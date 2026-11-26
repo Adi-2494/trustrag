@@ -1,10 +1,12 @@
 # 0016 - Claude subscription (`claude_code`) allowed in a private single-user cloud mode only (amends 0007)
 
-**Status:** Proposed (P8). Drafted 2026-11-06 by the architect from a decision the human made on 2026-11-06
-(SPEC-GAP-010). Revised 2026-11-06 after the security review of the plan (`docs/phases/p8-plan.md` section 8,
-findings M2, M4, L8). Amends ADR 0007 if accepted. ADR 0007 is not superseded: its rule "a subscription is for the
-subscriber's own use; deployments for other users need an API key" still holds. Changing the status of this ADR or
-of ADR 0007 is a human action (CLAUDE.md section 10).
+**Status:** Accepted (P8). Approved by the human on 2026-11-06 at the P8 plan gate. Drafted 2026-11-06 by the
+architect from a decision the human made on 2026-11-06 (SPEC-GAP-010). Revised 2026-11-06 after the security review
+of the plan (`docs/phases/p8-plan.md` section 8, findings M2, M4, L8), and again 2026-11-06 for the human's gate
+decision "single user only": the multi-user or public cloud mode is dropped (`docs/phases/p8-plan.md` section 9). Amends ADR
+0007. ADR 0007 is not superseded: its rule "a subscription is for the subscriber's own use; deployments for other
+users need an API key" still holds. Changing the status of this ADR or of ADR 0007 is a human action (CLAUDE.md
+section 10).
 
 ## Context
 - ADR 0007: three providers behind `LLMClient`. `claude_code` (the owner's Claude subscription, through the Claude
@@ -17,6 +19,9 @@ of ADR 0007 is a human action (CLAUDE.md section 10).
   single-user" cloud mode: reachable only through Tailscale, exactly one account, and startup refuses `claude_code`
   otherwise. Any multi-user or public deployment still needs `anthropic` or `bedrock`. Rationale given by the human:
   a VM that only its owner can reach and use is "the subscriber's own use" in the sense of ADR 0007.
+- Human decision at the P8 plan gate, 2026-11-06: "if single user setup does not require api key then go with
+  single user only". The owner cannot provide an API key or anything with monthly or annual billing. So P8 builds
+  only the single-user shape; no multi-user or public cloud mode is built.
 - Code today (read): `src/settings.py` has `llm_provider: Literal["claude_code", "anthropic", "bedrock"]`, default
   `claude_code`, and no notion of a deployment mode. `src/llm.py` selects the provider from `config.PROVIDER`.
   Accounts are created only by the admin CLI (`src/accounts.py`, ADR 0011, SPEC-GAP-031). `src/state.py` has
@@ -27,11 +32,14 @@ of ADR 0007 is a human action (CLAUDE.md section 10).
   legal question. **Not verified by me**; the human made the decision and owns it.
 
 ## Decision
-- **A new setting `DEPLOYMENT_MODE`**: `local` (default), `private_cloud`, `cloud`. `local` keeps every v1.0/P6/P7
-  behaviour unchanged, including `claude_code` as the default provider. The mode is **declared by the operator**; it
-  is a guard against misconfiguration, not a control against the owner (who could set `local` on the VM).
-- **`cloud`** (any multi-user or public deployment): `LLM_PROVIDER` must be `anthropic` or `bedrock`. `claude_code`
-  fails settings validation with a fixed message. This is the provisional P8-AC3 rule, kept.
+- **A new setting `DEPLOYMENT_MODE`**: `Literal["local", "private_cloud"]`, default `local`. `local` keeps every
+  v1.0/P6/P7 behaviour unchanged, including `claude_code` as the default provider. The mode is **declared by the
+  operator**; it is a guard against misconfiguration, not a control against the owner (who could set `local` on the
+  VM). Any other value fails settings validation.
+- **No multi-user or public cloud mode is built in P8** (human decision at the gate, 2026-11-06). **Forward rule**
+  (recorded here, not code): a future phase that adds a multi-user or public cloud deployment must use an API-key
+  provider (`anthropic` or `bedrock`) and must refuse `claude_code` at startup, per ADR 0007. That phase needs its
+  own ADR and plan.
 - **`private_cloud`** (the P8 reference setup, ADR 0017/0018). Settings validation requires all of:
   - `SSO_MODE=tailscale` (access only through `tailscale serve` with the trusted identity, ADR 0017);
   - `ACCOUNTS_ENABLED=true`;
@@ -45,8 +53,7 @@ of ADR 0007 is a human action (CLAUDE.md section 10).
   1. at process start of the cloud UI server (ASGI lifespan, ADR 0018): the process exits non-zero with one fixed
      sentence, no account names, no paths. The FastAPI app (`api/main.py`) refuses to start at all when
      `DEPLOYMENT_MODE=private_cloud`: it offers password sign-in and anonymous workspaces without the identity gate,
-     and exposing it is out of scope for the private shape (SPEC-GAP-099). In `cloud` mode the API starts as today
-     (with an API-key provider);
+     and exposing it is out of scope for the private shape (SPEC-GAP-099). In `local` mode the API starts as today;
   2. at every trusted-identity sign-in (ADR 0017), before a session is created;
   3. in the admin CLI: `create` is refused in `private_cloud` when any account row exists. This is check-then-insert,
      not one transaction; two concurrent admin runs could both pass. Accepted in writing (SPEC-GAP-128): two accounts
@@ -72,15 +79,18 @@ of ADR 0007 is a human action (CLAUDE.md section 10).
 - The $0 budget works: the owner's subscription answers questions on the private VM.
 - A single-user deployment cannot quietly become a shared one: adding a second account (CLI refuses), adding a second
   allowed login (validation refuses), switching to server mode (validation refuses) or turning SSO off (validation
-  refuses) all stop the app until the mode is changed, and changing to `cloud` then refuses `claude_code`.
+  refuses) all stop the app until the configuration is fixed. There is no shared cloud mode to switch to.
 - Residual: the owner can set `DEPLOYMENT_MODE=local` on the VM and bypass everything. Accepted: the guard protects
   against mistakes; misuse by the owner is out of scope (THREAT_MODEL row 69 draft).
 - Residual: anyone who controls the owner's tailnet identity, or a device signed in to it, uses the subscription
   (ADR 0017, THREAT_MODEL row 77 draft).
 - Usage still counts toward the plan's limits; `MAX_CALLS_PER_HOUR` is unchanged.
-- README, `.env.example` and `ARCHITECTURE.md` must state the three modes; ADR 0007 gets an "amended by 0016" note
-  when the human accepts this ADR.
-- SPEC P8-AC3 wording changes (decided by the human 2026-11-06; final wording confirmed at the phase gate).
+- README, `.env.example` and `ARCHITECTURE.md` must state the two modes; ADR 0007 gets an "amended by 0016" note
+  (the human accepted this ADR on 2026-11-06; the note is a docs task in the build, `docs/phases/p8-plan.md`).
+- SPEC P8-AC3 final wording decided by the human 2026-11-06 at the P8 gate (`docs/SPEC.md`).
+- The subscription is the one the owner already uses locally (no new bill). If it lapses, the cloud app cannot
+  answer questions; there is no free way to call Claude.
+- Multi-user or public cloud deployment is not available until a future phase adds it under the forward rule above.
 
 ## Evidence
 Read while planning: `docs/adr/0007-subscription-mode-for-local-use.md`, `docs/SPEC.md` P8, `docs/SPEC-GAPS.md` 010,

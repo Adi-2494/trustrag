@@ -1,8 +1,9 @@
 # P8 plan: cloud deployment with HTTPS and SSO
 
-Status: **DRAFT, awaiting human approval** (CLAUDE.md section 5, step 1). Nothing in this plan is built until the
-human approves it at T0, including ADRs 0016-0018 (Proposed), the amended P8-AC3 wording in `docs/SPEC.md`, and the
-two deviations from the AC wording (SPEC-GAP-095 "HTTP redirects", SPEC-GAP-104 "platform secret store").
+Status: **APPROVED by the human on 2026-11-06 at T0**, with one scope change: single-user only; the multi-user or
+public cloud mode is dropped (section 9). ADRs 0016-0018 are Accepted; the final P8-AC3 wording is in `docs/SPEC.md`;
+the two deviations from the AC wording (SPEC-GAP-095 "HTTP redirects", SPEC-GAP-104 "platform secret store") are
+accepted.
 Revised 2026-11-06 after the security-reviewer's review of the plan (findings H1-H3, M1-M6, L1-L8; section 8).
 
 Human decisions this plan is built on (2026-11-06, recorded as resolved SPEC-GAP-007, -008, -010):
@@ -11,6 +12,8 @@ Human decisions this plan is built on (2026-11-06, recorded as resolved SPEC-GAP
 2. SSO: Tailscale free personal plan, login through the tailnet's identity provider; HTTPS via `tailscale serve` on
    the free `*.ts.net` name with Tailscale-issued certificates; only the owner's tailnet devices; no Funnel.
 3. P8-AC3 amended: `claude_code` allowed only in an explicit private single-user cloud mode (ADR 0016).
+4. At the plan gate (2026-11-06): single-user only; no API key or billed service; no multi-user or public cloud mode
+   is built (section 9).
 
 Sources read for this plan: `CLAUDE.md`; `docs/SPEC.md` (B1-B9, P8); `docs/SPEC-GAPS.md` (001-092, especially 007,
 008, 010, 031, 035, 036, 038, 044, 048, 059, 068, 075, 088); `docs/adr/README.md`; ADRs 0007, 0011 in full; ADRs
@@ -53,9 +56,9 @@ In scope:
 - **SSO sign-in mapped to the P6 account** (P8-AC2): trusted identity header from `tailscale serve`, exactly one
   allowed login, mapped to one admin-created P6 account through the existing `Authenticator.start_session`
   (SPEC-GAP-093, -100, -101, -113, -115). ADR 0017.
-- **Provider policy by deployment mode** (P8-AC3 as amended): `DEPLOYMENT_MODE=local|private_cloud|cloud`; `cloud`
-  refuses `claude_code`; `private_cloud` allows it only with SSO, one account, local backends (SPEC-GAP-102, -103).
-  ADR 0016.
+- **Provider policy by deployment mode** (P8-AC3 final wording): `DEPLOYMENT_MODE` is `local` (default) or
+  `private_cloud`; `private_cloud` allows `claude_code` only with SSO, one account, local backends (SPEC-GAP-102,
+  -103). ADR 0016.
 - **Secrets outside image and repo** (P8-AC4): token as a root-managed 0400 file on the VM, mounted read-only as
   today; nothing secret in `.env`, compose, image or environment (SPEC-GAP-104, deviation). ADR 0018.
 - **Reproducible deployment from the repo plus a runbook** (P8-AC5): `docker-compose.cloud.yml`,
@@ -65,8 +68,10 @@ In scope:
   behaviour, file and command is unchanged (B1-B9, P6-AC3 golden file, P7 suites).
 
 Out of scope (not built in P8):
-- Multi-user or public cloud deployment (only the `cloud` mode's provider refusal is built); public exposure,
-  Tailscale Funnel, a custom domain, a public certificate authority other than Tailscale's.
+- Multi-user or public cloud deployment: no mode, setting, rule or test for it is built (human decision at the
+  gate, 2026-11-06). Forward rule only (ADR 0016): a future phase that adds it must use `anthropic` or `bedrock` and
+  refuse `claude_code`. Also out: public exposure, Tailscale Funnel, a custom domain, a public certificate authority
+  other than Tailscale's.
 - Exposing the FastAPI API in the cloud (it refuses to start in `private_cloud`); SSO for the API.
 - Server mode (Postgres/Valkey) in the cloud; TLS between containers; Redis ACL (SPEC-GAP-114).
 - OCI Vault, OCI CLI/SDK, instance principals, Terraform or any infrastructure-as-code; CI/CD deployment pipeline;
@@ -139,7 +144,7 @@ sequenceDiagram
 
 | Setting | Type / default | Validation |
 |---|---|---|
-| `DEPLOYMENT_MODE` | `Literal["local","private_cloud","cloud"]`, `local` | see rules below |
+| `DEPLOYMENT_MODE` | `Literal["local","private_cloud"]`, `local` | see rules below; any other value fails validation |
 | `SSO_MODE` | `Literal["off","tailscale"]`, `off` | `tailscale` only allowed with `DEPLOYMENT_MODE=private_cloud` |
 | `SSO_ALLOWED_LOGIN` | `str`, empty | private_cloud: exactly one value: no comma or whitespace, ASCII printable, 3-254 chars |
 | `SSO_ACCOUNT` | `str`, empty | private_cloud: `passwords.canonical_username(value)` is not None and equals the value |
@@ -147,10 +152,9 @@ sequenceDiagram
 | `SSO_DIAGNOSTICS` | `bool`, `false` | only allowed with `SSO_MODE=tailscale`; turns on `GET /_trustrag/identity` temporarily for V3/V4/V9 (review L1, SPEC-GAP-124) |
 
 Rules (one fixed sentence per failure, built like `_backend_problem`, never echoing values):
-- `cloud` + `llm_provider == "claude_code"` → refused (P8-AC3).
 - `private_cloud` requires `sso_mode == "tailscale"`, `accounts_enabled`, `vector_store == "chroma"`,
   `state_backend == "sqlite"`, valid `SSO_ALLOWED_LOGIN`, `SSO_ACCOUNT`, `PUBLIC_HOSTNAME`.
-- `local` and `cloud`: `sso_mode` must be `off`.
+- `local`: `sso_mode` must be `off`.
 - `private_cloud` refuses to start when any of these environment variables is set (non-empty): `CLAUDE_CODE_OAUTH_TOKEN`
   (the token must be the mounted file), `TRUSTRAG_API_URL` (the UI must use the in-process service), `API_KEY` (the
   API does not run), and, with `LLM_PROVIDER=claude_code`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` (review M4,
@@ -189,7 +193,7 @@ Unchanged: `Dockerfile`, `docker-compose.yml`, `.github/workflows/tests.yml`, `r
 
 ### 2.5 HTTP contract changes
 
-- **FastAPI `/v1/...`**: none (B7). The API refuses to start in `private_cloud`; in `local`/`cloud` it is unchanged and
+- **FastAPI `/v1/...`**: none (B7). The API refuses to start in `private_cloud`; in `local` it is unchanged and
   ignores any identity header (pinned by a test).
 - **Cloud UI server only** (`src/ui_server.py`):
 
@@ -266,7 +270,7 @@ Changed: `src/settings.py`, `src/config.py`, `src/service.py`, `src/accounts.py`
 `tests/test_security.py`, `.gitignore`, `.dockerignore`, `.env.example`, `README.md`, `SECURITY.md`, `CHANGELOG.md`, `THREAT_MODEL.md`,
 `ARCHITECTURE.md`, `docs/adr/0007-subscription-mode-for-local-use.md` ("amended by 0016" note, human gate),
 `docs/phases/p8-report.md` (verifier, then human for V1-V8).
-ADRs: 0016, 0017, 0018 (Proposed, written now). Dependencies: none new.
+ADRs: 0016, 0017, 0018 (Accepted by the human 2026-11-06). Dependencies: none new.
 
 ### 2.9 Risks
 
@@ -346,8 +350,7 @@ manual steps on the VM run by the human (section 3.6).
 | Criterion | Test file | Test name |
 |---|---|---|
 | `local` keeps `claude_code` default and all P6/P7 settings behaviour | `tests/test_deployment_mode.py` | `test_local_mode_is_default_and_keeps_claude_code` |
-| `cloud` refuses `claude_code` with a fixed message | `tests/test_deployment_mode.py` | `test_cloud_mode_refuses_claude_code` |
-| `cloud` accepts `anthropic` and `bedrock` | `tests/test_deployment_mode.py` | `test_cloud_mode_accepts_api_key_providers` |
+| `DEPLOYMENT_MODE` accepts only `local` and `private_cloud`; any other value fails validation with a fixed message | `tests/test_deployment_mode.py` | `test_unknown_deployment_mode_is_refused` |
 | `private_cloud` requires SSO tailscale, accounts on, one allowed login, valid account, hostname, local backends | `tests/test_deployment_mode.py` | `test_private_mode_requires_sso_accounts_and_local_backends` |
 | `SSO_MODE=tailscale` refused outside `private_cloud` | `tests/test_deployment_mode.py` | `test_sso_tailscale_refused_outside_private_mode` |
 | Runtime: zero or two accounts refused | `tests/test_deployment_mode.py` | `test_private_mode_refuses_zero_or_two_accounts` |
@@ -421,7 +424,7 @@ New asset: the owner's tailnet identity (it is the app login in private mode).
 | 66 | Another tailnet identity (shared device, invited user, tagged device) signs in | Allow-list of exactly one login; no auto sign-up; missing header refused | `test_login_not_on_allow_list_is_refused`, `test_sso_never_creates_an_account`, `test_ui_refused_identity_shows_fixed_page_without_fallback` |
 | 67 | Cross-site request or WebSocket from a page in the owner's browser rides the network identity; clickjacking | Byte-exact `Origin` check (403 / close before accept; `null`, suffix, case, port, trailing dot, duplicates refused); `X-Frame-Options: DENY`, `frame-ancestors 'none'`; Streamlit XSRF and CORS on | `test_cross_origin_http_request_is_refused_with_fixed_403`, `test_cross_origin_websocket_is_closed_before_accept`, `test_origin_null_suffix_case_port_and_duplicate_origin_refused`, `test_ui_server_closes_cross_origin_websocket_on_stcore_stream`, `test_ui_server_wraps_streamlit_with_security_middleware` |
 | 68 | Plain HTTP, downgrade, DNS rebinding | No HTTP listener; TLS by serve; HSTS; rebinding fails at TLS (certificate is for the ts.net name only) | `test_hsts_value_is_conservative`, `test_runbook_serves_https_only_and_never_enables_funnel`; V1, V2 |
-| 69 | Subscription quietly shared (second account, second login, server mode, mode switch) | ADR 0016 static + runtime checks; CLI refusal; `cloud` refuses `claude_code`. Residual: owner setting `local` on the VM | `test_private_mode_refuses_zero_or_two_accounts`, `test_cloud_mode_refuses_claude_code`, `test_admin_cli_refuses_second_account_in_private_mode`; V7 |
+| 69 | Subscription quietly shared (second account, second login, server mode, SSO off) | ADR 0016 static settings checks (SSO tailscale, one allowed login, accounts on, local backends) + runtime one-account check (lifespan, every SSO sign-in, per process in `app.py`); CLI refusal of a second account. No shared cloud mode exists in P8. Residual: owner setting `local` on the VM | `test_private_mode_requires_sso_accounts_and_local_backends`, `test_private_mode_refuses_zero_or_two_accounts`, `test_private_mode_refuses_wrong_or_disabled_single_account`, `test_admin_cli_refuses_second_account_in_private_mode`; V7 |
 | 70 | Subscription token leaks on the cloud VM (image, repo, env, inspect, backups, boot-volume backups or custom images, logs, argv, verifier runs) | 0400 file under 0700 root dir, read-only mount, never env; settings in `.env.cloud` (ignored), never `.env`; backups exclude `/etc/trustrag`; OCI boot-volume backups and custom images forbidden (they contain `/etc/trustrag` and `/var/lib/tailscale`); data archives 0600 or encrypted on the owner's machine; V6 never puts the token in argv; the verifier uses `config -q`, a scratch env file and an empty token file | `test_cloud_compose_mounts_token_read_only_and_sets_no_secret_env`, `test_cloud_env_example_contains_no_secret_values`, `test_cloud_compose_env_file_is_not_dot_env_and_is_ignored`, `test_cloud_compose_token_path_default_is_outside_home_and_repo`, `test_runbook_never_expands_secret_into_argv`, existing row 12; V6 |
 | 71 | Oracle account or identity-provider account takeover | Manual: MFA on both, no OCI API keys or instance principals (runbook checklist); not enforceable by code | `test_runbook_covers_required_sections` (checklist present) |
 | 72 | Accidental public exposure (Funnel, OCI ingress rule, `0.0.0.0` publish) | Runbook forbids Funnel and removes/denies the `funnel` node attribute in the tailnet policy; ingress removed; compose loopback-only | `test_runbook_serves_https_only_and_never_enables_funnel`, `test_runbook_removes_funnel_node_attribute`, `test_cloud_compose_publishes_only_loopback_and_one_service`; V2, V5 |
@@ -448,7 +451,7 @@ row 64 residual).
 
 | # | Task | Owner | Depends on | Parallel with |
 |---|---|---|---|---|
-| T0 | Approve plan; ADRs 0016-0018; P8-AC3 wording; SPEC-GAPs 093-115 incl. deviations 095 and 104 | **human** | – | – |
+| T0 | Approve plan; ADRs 0016-0018; P8-AC3 wording; SPEC-GAPs 093-128 incl. deviations 095 and 104. **Done 2026-11-06** (section 9) | **human** | – | – |
 | T1 | Failing tests of section 3 (incl. header seam for AppTest, extended pin test); run them, record output | qa-engineer | T0 | T2, T3a |
 | T2 | `docker-compose.cloud.yml`, `.env.cloud.example`, `.gitignore` / `.dockerignore` entries, `docs/deploy/oracle-tailscale.md` (runbook incl. V1-V9, V3b, V3c, the fail rule, tagging, Funnel attribute, forbidden actions, revocation) | devops | T0 | T1, T3a |
 | T3a | Parity check of `st.App` under uvicorn (config.toml, `st.context.headers`, XSRF, upload, health) in a scratch directory; report result before T3b. If it fails: stop and ask | backend | T0 | T1, T2 |
@@ -468,7 +471,7 @@ llm-eval-engineer: no task (no prompt, retrieval or eval change); `make eval-fre
 
 ## 6. Human gates expected
 
-1. **T0 decisions**: this plan; ADRs 0016, 0017, 0018 (and later their status, plus the "amended by 0016" note on
+1. **T0 decisions** (taken 2026-11-06, section 9): this plan; ADRs 0016, 0017, 0018 (and later their status, plus the "amended by 0016" note on
    ADR 0007); the amended P8-AC3 text in `docs/SPEC.md`; SPEC-GAPs 093-115; the two deviations from AC wording
    (095: no HTTP listener instead of a redirect; 104: files instead of a platform secret store).
 2. **Security controls**: new THREAT_MODEL rows 64-77 and changed text; `SECURITY.md`; the new trust in an identity
@@ -516,7 +519,7 @@ New, all open, conservative defaults in `docs/SPEC-GAPS.md`:
 | 099 | What is exposed | UI only, in-process service, loopback publish; API not run, never reads the header |
 | 100 | Identity → account mapping | `SSO_ALLOWED_LOGIN` (one) + `SSO_ACCOUNT`; admin-created; no auto sign-up |
 | 101 | UI in SSO mode | Gate first; password form hidden; anonymous kept behind gate; sign-out without auto re-sign-in |
-| 102 | How private mode is declared and enforced | `DEPLOYMENT_MODE`; static + runtime checks; API refuses in private mode |
+| 102 | How private mode is declared and enforced | `DEPLOYMENT_MODE` (`local` or `private_cloud`); static + runtime checks; API refuses in private mode (amended at the gate: no multi-user cloud mode) |
 | 103 | "Exactly one account" | One row, enabled, equals `SSO_ACCOUNT`; CLI refuses a second |
 | 104 | Platform secret store at $0 | Root-managed files on the VM; OCI Vault not used; deviation confirmed by the human |
 | 105 | Free-tier size, idle reclamation, capacity. Not verified | Fit 2 OCPU/12 GB; accepted risks; no PAYG |
@@ -576,10 +579,45 @@ The security-reviewer reviewed this plan on 2026-11-06. Every finding was accept
 
 - Files written: `docs/phases/p8-plan.md`; `docs/adr/0016-subscription-in-private-single-user-cloud-mode.md`,
   `docs/adr/0017-tailscale-serve-for-https-and-sso.md`, `docs/adr/0018-single-vm-oracle-always-free-deployment.md`
-  (all Proposed); `docs/adr/README.md` (three rows); `docs/SPEC-GAPS.md` (007, 008, 010 resolved; 093-115 added);
+  (Accepted 2026-11-06); `docs/adr/README.md` (three rows); `docs/SPEC-GAPS.md` (007, 008, 010 resolved; 093-115 added);
   `docs/SPEC.md` (P8 status row, goal text, amended P8-AC3).
 - Decisions needing human approval at T0: ADRs 0016-0018; P8-AC3 wording; deviations SPEC-GAP-095 and -104; trusting
   an identity header (ADR 0017) as a new security control; the two-stage gate (SPEC-GAP-112); the review fixes of
   section 8 and SPEC-GAPs 116-128 (notably 116 tagged-node behaviour and 128 the accepted CLI race).
 - Blocking unknowns: SPEC-GAP-093 (serve header stripping, only checkable on the VM) and SPEC-GAP-097 (`st.App`
   parity, checkable locally in T3a).
+
+---
+
+## 9. Human gate decisions (2026-11-06)
+
+The human approved this plan at T0 on 2026-11-06 with one scope change. Their words: "if single user setup does not
+require api key then go with single user only for the above items. i cannot give any api key or anything that
+requires monthly or annual billing."
+
+1. **Single-user only.** The multi-user or public cloud deployment mode is dropped entirely. `DEPLOYMENT_MODE` is
+   `Literal["local","private_cloud"]`, default `local`; any other value fails settings validation
+   (`test_unknown_deployment_mode_is_refused`). No rule, test, file or threat-row mitigation for a shared cloud mode
+   is built. Forward rule (ADR 0016, not code): a future phase that adds multi-user or public cloud deployment must
+   use an API-key provider (`anthropic` or `bedrock`) and refuse `claude_code`, with its own ADR and plan.
+   Threat row 69 now rests on the static settings checks, the runtime one-account check and the CLI refusal.
+2. **P8-AC3 final wording** recorded in `docs/SPEC.md`, marked "decided by the human 2026-11-06 at the P8 gate". The
+   P8 status row in `docs/SPEC.md` says the plan was approved 2026-11-06.
+3. **ADRs 0016, 0017, 0018: Accepted (P8)**, approved by the human 2026-11-06; `docs/adr/README.md` rows updated. The
+   "amended by 0016" note on ADR 0007 is still a build-time docs task (section 2.8).
+4. **SPEC-GAPs 093-128: defaults accepted by the human.** In `docs/SPEC-GAPS.md`:
+   - "resolved — default accepted by the human, 2026-11-06": 095 (no HTTP listener instead of a redirect), 104
+     (root-only files on the VM instead of OCI Vault), 116 (tagged-source identity assumption; V9 stays the stop
+     rule), 128 (concurrent CLI create fails closed), and every gap whose default is a design choice with no check
+     still to run: 096, 098, 099, 100, 101, 102, 103, 105, 107, 108, 109, 111, 112, 113, 114, 115, 118, 119, 121,
+     122, 124, 126.
+   - "open — default accepted 2026-11-06; confirm at V-checks" (default is a stop rule or a manual check or
+     measurement on the VM): 093 (V3), 094 (serve syntax recorded), 106 (memory measured), 110 (tailnet policy and
+     key expiry recorded, V5), 117 (V3c evidence), 123 (V5 policy excerpt), 125 (V6 uid check), 127 (V8 Docker
+     release).
+   - "open — default accepted 2026-11-06; confirm at T3a" (stop rule checked locally before build, not on the VM):
+     097 (`st.App` parity), 120 (`app.py` runs in the same process as the marker).
+   - Amended for the scope change: 010 (ADR 0016 accepted; single-user only), 102 (two modes only).
+5. **Cost.** The subscription used on the VM is the one the owner already uses locally: no new bill, no API key, no
+   paid service. If that subscription lapses, the cloud app cannot answer questions; there is no free way to call
+   Claude.

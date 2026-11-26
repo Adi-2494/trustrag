@@ -1,9 +1,10 @@
 # 0018 - Reference cloud deployment: one Oracle Cloud Always Free Ampere A1 VM, one container, local storage, secrets as root-managed files
 
-**Status:** Proposed (P8). Drafted 2026-11-06 by the architect. Host and budget decided by the human on 2026-11-06
-(SPEC-GAP-007): Oracle Cloud "Always Free" Ampere A1 (ARM) VM, $0 in total. The secret-store choice below deviates
-from the wording of P8-AC4 and needs human confirmation (SPEC-GAP-104). Revised 2026-11-06 after the security
-review of the plan (`docs/phases/p8-plan.md` section 8, findings H3, M1, M3, L3, L4, L5, L7).
+**Status:** Accepted (P8). Approved by the human on 2026-11-06 at the P8 plan gate. Drafted 2026-11-06 by the
+architect. Host and budget decided by the human on 2026-11-06 (SPEC-GAP-007): Oracle Cloud "Always Free" Ampere A1
+(ARM) VM, $0 in total. The secret-store choice below deviates from the wording of P8-AC4; the human accepted the
+deviation on 2026-11-06 (SPEC-GAP-104). Revised 2026-11-06 after the security review of the plan
+(`docs/phases/p8-plan.md` section 8, findings H3, M1, M3, L3, L4, L5, L7).
 
 ## Context
 - SPEC P8-AC4: secrets come from the platform's secret store, never from the image or repo. P8-AC5: deployment is

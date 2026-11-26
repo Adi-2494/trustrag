@@ -1,10 +1,11 @@
 # 0017 - HTTPS and SSO through `tailscale serve`: trusted identity header, one allowed login, behind the existing `Authenticator`
 
-**Status:** Proposed (P8). Drafted 2026-11-06 by the architect. The SSO provider (Tailscale free personal plan) and
-the HTTPS approach (`tailscale serve` on the free `*.ts.net` name, Tailscale-issued certificates, no Funnel) were
-decided by the human on 2026-11-06 (SPEC-GAP-008). This record decides how the app consumes that identity and where
-Tailscale runs. It adds a security control (THREAT_MODEL rows 64-68 and 78-82 draft), so it needs human approval. Revised 2026-11-06
-after the security review of the plan (`docs/phases/p8-plan.md` section 8, findings H1, H2, M1, M3, M5, M6, L1, L6).
+**Status:** Accepted (P8). Approved by the human on 2026-11-06 at the P8 plan gate. Drafted 2026-11-06 by the
+architect. The SSO provider (Tailscale free personal plan) and the HTTPS approach (`tailscale serve` on the free
+`*.ts.net` name, Tailscale-issued certificates, no Funnel) were decided by the human on 2026-11-06 (SPEC-GAP-008).
+This record decides how the app consumes that identity and where Tailscale runs. It adds a security control
+(THREAT_MODEL rows 64-68 and 78-82 draft), so it needed human approval (given 2026-11-06). Revised 2026-11-06 after
+the security review of the plan (`docs/phases/p8-plan.md` section 8, findings H1, H2, M1, M3, M5, M6, L1, L6).
 
 ## Context
 - SPEC P8-AC1: HTTPS only; HTTP redirects; security headers set. P8-AC2: SSO login maps to P6 accounts.
