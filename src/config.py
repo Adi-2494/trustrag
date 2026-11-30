@@ -174,6 +174,11 @@ PROMPT_VERSIONS = {
 }
 
 # ---------------------------------------------------------------------------
+# Efficiency (P9)
+# ---------------------------------------------------------------------------
+ANSWER_CACHE: bool = SETTINGS.answer_cache  # off by default (SPEC-GAP-133)
+
+# ---------------------------------------------------------------------------
 # Cloud deployment (P8, ADR 0016/0017/0018)
 # ---------------------------------------------------------------------------
 # Mirrors of the pydantic-settings values, read at call time like the P6 settings above.

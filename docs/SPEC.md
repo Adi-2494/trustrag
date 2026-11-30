@@ -117,8 +117,11 @@ Scope (draft; detail and verified "already done" findings in `docs/phases/p9-pla
   (API-key-only, async, wrong fit); retrieval changes (ADR 0006 stands); new runtime dependencies.
 
 Acceptance criteria (draft):
-- P9-AC1: `ask` and `upload` record and expose the model-call count and input/output token totals for the request;
-  when the provider returns no usage, call-count is still correct and tokens are reported as 0 (never fabricated).
+- P9-AC1: `ask` and `upload` record per-request model-call count and input/output token totals; the service
+  surfaces them to the in-process caller (via `AskResult.usage` from `src/models.py`) and logs them in the
+  `ask.usage` / `upload.usage` event; the HTTP API response body and OpenAPI schema stay v1-identical (B7
+  preserved — `usage` is NOT exposed on the HTTP response; see SPEC-GAP-143). When the provider returns no usage,
+  call-count is still correct and tokens are reported as 0 (never fabricated).
 - P9-AC2: On `anthropic`/`bedrock`, requests set `cache_control` breakpoints on the static system/document prefix;
   the `claude_code` path is unchanged. Model outputs are identical to before.
 - P9-AC3: With `ANSWER_CACHE=true`, an exact repeat question in the same workspace is served from cache together

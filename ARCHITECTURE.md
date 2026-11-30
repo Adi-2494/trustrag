@@ -424,6 +424,64 @@ logged. `/metrics` exposes counters and stage timings in Prometheus format. Prom
 versions (`config.PROMPT_VERSIONS`) are also stored with every evaluation run, so a behaviour change can be
 traced to the prompt change that caused it.
 
+## Token and model-call efficiency (P9)
+
+P9 reduces the tokens and model calls spent per answer and per upload without touching answer or trust-score
+quality, and without regressing the v1.0 contract. The deployment it targets is the P8 private single-user cloud,
+whose `claude_code` subscription path is flat-rate: the goal is usage budget, not dollars (SPEC-GAP-129). Three
+additions, each behind an existing seam. Decisions: [ADR 0019](docs/adr/0019-prompt-caching-on-api-path.md) (prompt
+caching) and [ADR 0020](docs/adr/0020-safe-scoped-answer-cache.md) (answer cache). No new dependency.
+
+### Per-request usage monitoring
+
+Pre-P9 monitoring already recorded tokens and calls per purpose and globally (`METRICS`, the `llm.call` event); what
+was missing was a per-request (per-answer / per-upload) aggregate. A `contextvars` accumulator in `src/observability.py`
+(`start_usage` / `record_call_usage` / `read_usage`, the same pattern as `request_id_var`) now carries one request's
+totals. `call_claude` feeds it after every successful call with the real `input_tokens` / `output_tokens` /
+`cache_read_input_tokens`; when the provider returns no usage (the `claude_code` CLI, or a test `FakeLLM`) only the
+call count is recorded and tokens stay `0` — never fabricated. `TrustRAGService` calls `start_usage()` at the top of
+`ask` / `upload`, reads the accumulator at the end, and surfaces the totals two ways: on the in-process result
+(`AskResult.usage` / `UploadResult.usage`, a `NotRequired[CallUsage]` TypedDict of `calls`, `input_tokens`,
+`output_tokens`, `cache_read_input_tokens`, `cache_hit`), and in one summary log line per request (`ask.usage` /
+`upload.usage`). The scanner's parallel worker threads accumulate into the same bag through `in_current_context`
+(`copy_context` shares the object; the accumulator takes a lock). Upload counts its scan and OCR calls; a `_CountingLLM`
+wrapper counts calls for alternative clients that bypass `call_claude` without double-counting the real path.
+
+The **HTTP API stays v1-identical (B7)**: `usage` is exposed in-process and in the `ask.usage` / `upload.usage` logs
+only. `api/main.py` declares local `AskResult` / `UploadResult` TypedDicts (same component names, v1 fields only) as its
+`response_model`, so FastAPI strips `usage` from both the OpenAPI schema and the JSON response body; the service still
+returns the richer internal type (SPEC-GAP-131, SPEC-GAP-143).
+
+### Prompt caching on the API path
+
+`src/llm.py:_call_api` now sends the system prompt and user content in Anthropic block form with a `cache_control`
+`{"type": "ephemeral"}` breakpoint on the large static prefix (`_build_cached_blocks`), so `anthropic` / `bedrock`
+reuse the cached prefix across repeated calls at a large input-token discount with identical outputs. `_call_api`
+returns `cache_read_input_tokens` alongside the usual usage (mirroring what `src/claude_code.py` already reads). The
+`claude_code` subscription path never reaches `_call_api`, so it is **unchanged**: whether `cache_control` can be sent
+in through the Claude Code CLI is not verified, and prompt caching therefore helps API-key providers only until that is
+resolved (SPEC-GAP-130). There is no threat-model change: the breakpoints sit on the app's own static system prompt and
+document text stays tag-wrapped and escaped.
+
+### Safe, scoped answer cache
+
+`src/answer_cache.py` is an opt-in, **off-by-default** (`ANSWER_CACHE=false`, `src/settings.py` → `config.ANSWER_CACHE`)
+exact-match answer cache that reuses the existing `state.cache_*` seam (namespaces `"answer"` and `"docset"`), with no
+new store, interface or dependency. A key is `sha256(workspace_id \x00 docset_version \x00 normalised_question)`, where
+normalisation is **case-fold + whitespace collapse only** — no stemming, synonym or embedding-similarity match (the
+fuzzy variant is deferred, SPEC-GAP-132, -134). Because `workspace_id` is in the key and `service._authorize` runs
+before any cache read, an entry can never cross a workspace or account. `docset_version` is a per-workspace counter
+bumped by `answer_cache.bump_docset_version`, which `TrustRAGService` calls on every write (`upload`, `clear_documents`,
+`clear`); a bump moves every cached key off the current version, so any upload, re-index or deletion makes the old
+entries unreachable without a scan-and-delete, and no stale answer is served. A hit returns the stored `answer`
+**and** its stored `Verification` together, so the claim-by-claim trust score is preserved (B3) and a hit reports
+`cache_hit=True` with zero model calls. With the default off, behaviour is byte-for-byte the v1.0 baseline.
+
+Two residuals are accepted in writing: local-mode SQLite entries become key-unreachable after a version bump but are
+not physically reclaimed (SPEC-GAP-145; server mode has the 24 h TTL from `state_postgres`), and `bump_docset_version`
+is a non-atomic read-modify-write accepted for the single-user private cloud (SPEC-GAP-144) — even a duplicate bump
+still moves keys off the old version, so no stale or cross-workspace answer is served.
+
 ## Evaluation
 
 The evaluation suite (`eval/`) is a client of the pipeline modules. It is not part of the product and is not in the

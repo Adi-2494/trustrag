@@ -6,6 +6,32 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Per-request usage monitoring (P9, S1).** Every `ask` and `upload` request now reports the total model-call count
+  and input / output token totals for that request. Totals are written to the structured JSON logs as `ask.usage` and
+  `upload.usage` events (`calls`, `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_hit`) and
+  surfaced on `AskResult.usage` / `UploadResult.usage` (additive `NotRequired` field — the HTTP API v1 schema is
+  unchanged). Token counts are 0 when the provider returns no usage data (`claude_code` CLI, fake clients); they are
+  never fabricated. A `contextvars`-based per-request accumulator in `src/observability.py` feeds from each
+  `call_claude` call without changing the `LLMClient` protocol.
+- **Offline efficiency counter (P9, S4).** `make eval-free` now also reports calls-per-answer and tokens-per-answer
+  over the existing eval corpus using the fake / replay client, so any future prompt or routing change can be shown
+  not to increase call-count. No network. The existing `make eval` (human gate) remains the quality proof.
+- **API-path prompt caching (P9, S2; `anthropic` / `bedrock` providers only).** `src/llm.py:_call_api` now sends the
+  system prompt as a block with an Anthropic `cache_control: {"type": "ephemeral"}` breakpoint, so repeated calls
+  with the same large static prefix read from Anthropic's server-side cache rather than re-sending the full prefix.
+  Outputs are identical; no change to the `LLMClient` protocol. The `claude_code` subscription CLI path is
+  unchanged — `cache_control` is not expressed through the CLI until SPEC-GAP-130 is resolved.
+- **Safe, off-by-default exact-match answer cache (P9, S3; `ANSWER_CACHE=false`).** A new module `src/answer_cache.py`
+  caches answers per `(workspace_id, docset_version, normalised_question)` using the existing `state.cache_*` seam
+  (new namespace `"answer"`) with no new dependency. A cache hit returns the stored answer **and** its `Verification`
+  atomically, so the trust score (B3) is preserved on every hit. The cache is invalidated on any upload, delete or
+  clear by bumping a per-workspace `docset_version` counter. Off by default; server mode inherits the existing 24 h
+  TTL. See ADR 0020 and README "Answer cache".
+- **Threat model (P9 draft):** rows 83-87 for the answer-cache security surface; new known limits (local-mode rows
+  not physically reclaimed, SPEC-GAP-145; non-atomic version bump, SPEC-GAP-144; prompt caching adds no new threat
+  surface). Needs human approval at the P9 phase gate.
+- No new Python dependencies in P9. The subscription path is unchanged.
+
 - **Private single-user cloud deployment (P8, opt-in):** `DEPLOYMENT_MODE=private_cloud` deploys TrustRAG on an
   Oracle Always Free VM with HTTPS and SSO at zero extra cost. `tailscale serve` terminates TLS on the owner's
   `*.ts.net` name and injects the `Tailscale-User-Login` identity header; a new ASGI middleware

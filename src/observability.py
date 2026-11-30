@@ -24,6 +24,91 @@ T = TypeVar("T")
 request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
 logger = logging.getLogger("trustrag")
 
+# ---------------------------------------------------------------------------
+# Per-request usage accumulator (P9-AC1, S1)
+# ---------------------------------------------------------------------------
+# Each ask/upload request starts a fresh accumulator via start_usage().
+# call_claude() increments it on every model call.  service.ask/upload reads it
+# via read_usage() after the pipeline finishes and attaches it to the result.
+# Using a ContextVar mirrors the request_id_var pattern and means worker threads
+# that inherit the context (see in_current_context) accumulate into the same bag.
+
+
+class _UsageAccumulator:
+    """Mutable bag of per-request call and token totals.
+
+    Thread-safe: upload's injection scanner runs LLM batches in a ThreadPoolExecutor and passes
+    this accumulator via in_current_context (copy_context shares the same object reference across
+    threads), so concurrent add() calls would race without a lock.  The ask path is sequential but
+    benefits from the same guard with no measurable overhead.
+    """
+
+    __slots__ = ("_lock", "cache_read_input_tokens", "calls", "input_tokens", "output_tokens")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.calls: int = 0
+        self.input_tokens: int = 0
+        self.output_tokens: int = 0
+        self.cache_read_input_tokens: int = 0
+
+    def add(
+        self, *, calls: int = 1, input_tokens: int = 0, output_tokens: int = 0, cache_read_input_tokens: int = 0
+    ) -> None:
+        with self._lock:
+            self.calls += calls
+            self.input_tokens += input_tokens
+            self.output_tokens += output_tokens
+            self.cache_read_input_tokens += cache_read_input_tokens
+
+
+_usage_var: contextvars.ContextVar[_UsageAccumulator | None] = contextvars.ContextVar("request_usage", default=None)
+
+
+def start_usage() -> None:
+    """Reset the per-request usage accumulator for the current context.  Call once at the
+    start of each ask/upload request, before any model calls."""
+    _usage_var.set(_UsageAccumulator())
+
+
+def record_call_usage(
+    *,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cache_read_input_tokens: int = 0,
+) -> None:
+    """Accumulate one model call into the current request's usage bag.  Called from
+    llm.call_claude after every successful call.  Safe to call with zeros (fake client)."""
+    acc = _usage_var.get()
+    if acc is not None:
+        acc.add(
+            calls=1,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_input_tokens=cache_read_input_tokens,
+        )
+
+
+def read_usage(*, cache_hit: bool = False) -> "dict[str, Any]":
+    """Return a snapshot of the current request's usage as a plain dict (matches CallUsage).
+    If no accumulator is active (called outside a request), returns all-zeros."""
+    acc = _usage_var.get()
+    if acc is None:
+        return {
+            "calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "cache_hit": cache_hit,
+        }
+    return {
+        "calls": acc.calls,
+        "input_tokens": acc.input_tokens,
+        "output_tokens": acc.output_tokens,
+        "cache_read_input_tokens": acc.cache_read_input_tokens,
+        "cache_hit": cache_hit,
+    }
+
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:

@@ -1,6 +1,6 @@
 # 0020 - Safe, scoped, off-by-default answer cache
 
-**Status:** Proposed (P9)
+**Status:** Accepted (P9) — approved by the human 2026-11-30
 
 ## Context
 To cut model calls per answer on the flat-rate subscription deployment (P9, SPEC-GAP-129), an answer cache can
@@ -42,3 +42,29 @@ The cache uses a new namespace `"answer"` behind `state.cache_*`; no new store, 
 To be produced at build/verify: tests for exact-repeat hit with trust score, re-index invalidation,
 no-cross-workspace, trust carried on hit, TTL/delete behaviour; `make eval` (human gate) shows no quality
 regression. **Not verified** at proposal time: real call-count reduction (measured at verify, not claimed).
+
+### As built (P9)
+
+Implemented in `src/answer_cache.py` behind the existing `state.cache_*` seam (namespaces `"answer"` and `"docset"`),
+with the setting `ANSWER_CACHE` (`src/settings.py` → `config.ANSWER_CACHE`, default `false`). `_cache_key` is
+`sha256(workspace_id \x00 docset_version \x00 normalised_question)`; `_normalise` is case-fold + whitespace collapse
+only (no fuzzy match, SPEC-GAP-132/134). `bump_docset_version(workspace_id)` increments the per-workspace counter and
+is called by `TrustRAGService.upload`, `clear_documents` and `clear`; `service.ask` consults the cache only when
+`config.ANSWER_CACHE` is on, authorises first (`_authorize` before any cache read), and on a hit returns the stored
+answer with its stored `Verification` and `cache_hit=True` at zero model calls. Tests: `tests/test_answer_cache.py`
+(exact-repeat hit with trust score, re-index invalidation, no-cross-workspace/account, trust carried on hit,
+off-by-default no-op). Real call-count reduction still requires `make eval` (human gate) and is not asserted here.
+
+Two residuals are **accepted in writing** (2026-11-30), no code change needed:
+
+- **Local-mode entries are not physically reclaimed** (SPEC-GAP-145): after a `bump_docset_version` the old
+  SQLite `answer` rows become key-unreachable (the key includes `docset_version`) so they are never served, but the
+  rows remain in the database. Accepted because the cache is off by default and bounded by workspaces × distinct
+  questions; version-unreachability guarantees no stale answer is served. Server mode already reclaims via the 24 h
+  TTL in `state_postgres`. A future local-mode purge sweep would belong here and in THREAT_MODEL "Not defended
+  against"; none is added in P9.
+- **`bump_docset_version` is a non-atomic read-modify-write** (SPEC-GAP-144): two concurrent uploads to the same
+  workspace could read the same version and both write the same next value, so one bump is lost. Accepted for the
+  single-user / single-container P8 private cloud: any bump — even a duplicate — still moves all cached keys off the
+  current version, so T-P9-1 (no cross-workspace) and T-P9-2 (no stale after re-index) hold regardless. `src/state.py`
+  is unchanged; this mirrors the admin-CLI race accepted in SPEC-GAP-128.

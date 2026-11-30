@@ -17,19 +17,51 @@ import hashlib
 import json
 import time
 from collections.abc import Callable
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
-from src import config, retrieval, state
+from src import answer_cache, config, retrieval, state
 from src.chunker import chunk_pages
 from src.generator import generate_answer, is_refusal
 from src.injection_scanner import filter_chunks, scan_chunks
 from src.interfaces import Authenticator, VectorStore
 from src.llm import LLMClient, LLMError, call_claude
 from src.loader import load_pdf
-from src.models import AskResult, Principal, SessionInfo, UploadResult, WorkspaceList
-from src.observability import METRICS, event, new_request_id, stage
+from src.models import AskResult, CallUsage, Principal, SessionInfo, UploadResult, WorkspaceList
+from src.observability import METRICS, event, new_request_id, read_usage, record_call_usage, stage, start_usage
 from src.safety import sanitize_filename
 from src.verifier import verify_answer
+
+
+class _CountingLLM:
+    """Thin wrapper around any LLMClient: records every call into the per-request usage accumulator.
+
+    This is the bridge that makes usage counting work with FakeLLM in tests AND with the real
+    call_claude in production.  When call_claude is used directly, it already calls
+    record_call_usage internally (see src/llm.py).  To avoid double-counting, _CountingLLM
+    only records when the wrapped client is NOT call_claude (i.e. when it's a fake/alternative
+    client that bypasses call_claude entirely).
+    """
+
+    def __init__(self, inner: LLMClient) -> None:
+        self._inner = inner
+        self._is_real = inner is call_claude
+
+    def __call__(
+        self,
+        model: str,
+        system: str,
+        prompt: "str | list[Any]",
+        max_tokens: int,
+        effort: "str | None" = None,
+        *,
+        purpose: str = "other",
+    ) -> str:
+        result = self._inner(model, system, prompt, max_tokens, effort, purpose=purpose)
+        if not self._is_real:
+            # Fake/alternative client: call_claude was not invoked, so the accumulator hasn't been
+            # updated.  Count the call; tokens are 0 because we have no usage data (never fabricate).
+            record_call_usage(input_tokens=0, output_tokens=0, cache_read_input_tokens=0)
+        return result
 
 
 class UploadRejected(Exception):
@@ -78,7 +110,11 @@ class TrustRAGService:
 
             store = storage.make_vector_store()
         self.store = store
-        self.llm: LLMClient = llm or call_claude
+        # Wrap the LLM client so every call is counted in the per-request usage accumulator
+        # (S1, P9-AC1).  _CountingLLM skips the increment when the inner client IS call_claude
+        # because call_claude already calls record_call_usage directly.
+        inner_llm: LLMClient = llm or call_claude
+        self.llm: LLMClient = _CountingLLM(inner_llm)
         self._authenticator = authenticator
         self._password_login = password_login
         self._identity_login = identity_login
@@ -189,6 +225,7 @@ class TrustRAGService:
         """Remove every document but keep the workspace (and its owner): the UI's "Clear all documents"."""
         self._authorize(workspace, session)
         self.store.clear(workspace)
+        answer_cache.bump_docset_version(workspace)  # S3: invalidate cached answers for this workspace (T-P9-2)
 
     def clear(self, workspace: str, *, session: str | None = None) -> None:
         """Delete the workspace: an owner's one is tombstoned (its id is never reused), an anonymous one is emptied."""
@@ -196,6 +233,7 @@ class TrustRAGService:
         if principal is not None:
             state.tombstone_workspace(workspace, principal["account_id"])  # first, so a racing upload sees it
             event("workspace.deleted", account_id=principal["account_id"])
+        answer_cache.bump_docset_version(workspace)  # S3: invalidate cached answers before clearing (T-P9-2)
         self.store.clear(workspace)
 
     def login_raw(self, raw_body: bytes, client_key: str | None = None) -> SessionInfo:
@@ -227,6 +265,7 @@ class TrustRAGService:
         """Read, scan and index one PDF. Raises LoaderError / LLMError / UploadRejected with user-safe messages."""
         self._authorize(workspace, session)  # before the size check, loader, OCR and scanner: no work for strangers
         new_request_id(request_id)
+        start_usage()  # S1: reset per-request accumulator for this upload (scan + OCR calls counted here)
         name = sanitize_filename(file_name)
         excluded = sorted(set(config.DEFAULT_EXCLUDED_RISKS) | set(excluded_risks or []))
         if len(data) > config.MAX_UPLOAD_MB * 1024 * 1024:
@@ -239,6 +278,7 @@ class TrustRAGService:
             safe = filter_chunks(chunks, report, excluded)
             self.store.delete_file(workspace, name)  # replace an older version of this file (this workspace only)
             self.store.add_chunks(workspace, safe)
+            answer_cache.bump_docset_version(workspace)  # S3: any upload invalidates cached answers (T-P9-2)
             try:
                 self._authorize(workspace, session)  # the owner may have deleted the workspace meanwhile
             except WorkspaceNotFound:
@@ -248,6 +288,23 @@ class TrustRAGService:
                 self.store.delete_file(workspace, name)
                 raise
             result.update(pages=len(pages), chunks=len(chunks), removed=len(chunks) - len(safe))
+        # S1: read the accumulated call/token totals and attach to the result.
+        usage_data = read_usage(cache_hit=False)
+        upload_usage: CallUsage = {
+            "calls": usage_data["calls"],
+            "input_tokens": usage_data["input_tokens"],
+            "output_tokens": usage_data["output_tokens"],
+            "cache_read_input_tokens": usage_data["cache_read_input_tokens"],
+            "cache_hit": False,
+        }
+        event(
+            "upload.usage",
+            calls=upload_usage["calls"],
+            input_tokens=upload_usage["input_tokens"],
+            output_tokens=upload_usage["output_tokens"],
+            cache_read_input_tokens=upload_usage["cache_read_input_tokens"],
+            cache_hit=False,
+        )
         METRICS.inc("uploads_total")
         METRICS.inc("chunks_removed_total", len(chunks) - len(safe))
         return {
@@ -256,6 +313,7 @@ class TrustRAGService:
             "chunks_indexed": len(safe),
             "chunks_removed": len(chunks) - len(safe),
             "report": report,
+            "usage": upload_usage,
         }
 
     # ------------------------------------------------------------------ ask
@@ -263,9 +321,35 @@ class TrustRAGService:
         self, workspace: str, question: str, request_id: str | None = None, *, session: str | None = None
     ) -> AskResult:
         """Answer from the workspace's documents and fact-check the answer. Raises LLMError if answering fails."""
-        self._authorize(workspace, session)  # before retrieval
+        self._authorize(workspace, session)  # before retrieval — also before cache lookup (T-P9-1)
         request_id = new_request_id(request_id)
+        start_usage()  # S1: reset per-request accumulator for this ask
         started = time.time()
+
+        # S3 (P9-AC3): check the exact-match answer cache when enabled.
+        if config.ANSWER_CACHE:
+            cached = answer_cache.get(workspace, question)
+            if cached is not None:
+                usage: CallUsage = {
+                    "calls": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "cache_hit": True,
+                }
+                event("ask.usage", calls=0, input_tokens=0, output_tokens=0, cache_read_input_tokens=0, cache_hit=True)
+                METRICS.inc("questions_total")
+                return {
+                    "question": question,
+                    "answer": cached.answer,
+                    "refused": is_refusal(cached.answer),
+                    "chunks": cached.chunks,
+                    "verification": cached.verification,
+                    "seconds": round(time.time() - started, 1),
+                    "request_id": request_id,
+                    "usage": usage,
+                }
+
         with stage("ask", question_chars=len(question)) as result:
             chunks = retrieval.retrieve(self.store, workspace, question, client=self.llm)
             answer = generate_answer(question, chunks, self.llm)
@@ -275,6 +359,28 @@ class TrustRAGService:
                 verification = None  # the fact-check is a safety net: still return the answer, flagged as unchecked
                 event("verify.skipped")
             result.update(trust_score=verification["trust_score"] if verification else None)
+
+        # S3: store non-error result in the cache (only when ANSWER_CACHE is on).
+        if config.ANSWER_CACHE:
+            answer_cache.put(workspace, question, answer, verification, chunks)
+
+        # S1: read the accumulated call/token totals and attach to the result.
+        usage_data = read_usage(cache_hit=False)
+        ask_usage: CallUsage = {
+            "calls": usage_data["calls"],
+            "input_tokens": usage_data["input_tokens"],
+            "output_tokens": usage_data["output_tokens"],
+            "cache_read_input_tokens": usage_data["cache_read_input_tokens"],
+            "cache_hit": False,
+        }
+        event(
+            "ask.usage",
+            calls=ask_usage["calls"],
+            input_tokens=ask_usage["input_tokens"],
+            output_tokens=ask_usage["output_tokens"],
+            cache_read_input_tokens=ask_usage["cache_read_input_tokens"],
+            cache_hit=False,
+        )
         METRICS.inc("questions_total")
         return {
             "question": question,
@@ -284,4 +390,5 @@ class TrustRAGService:
             "verification": verification,
             "seconds": round(time.time() - started, 1),
             "request_id": request_id,
+            "usage": ask_usage,
         }

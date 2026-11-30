@@ -64,6 +64,9 @@ class Settings(BaseSettings):
     database_url: str = Field(default="", repr=False)
     redis_url: str = Field(default="", repr=False)
 
+    # Efficiency (P9): opt-in answer cache.  Off by default to preserve byte-identical baseline behaviour.
+    answer_cache: bool = False  # SPEC-GAP-133: exact-match per-workspace answer cache (safe default = off)
+
     # Cloud deployment (P8, ADR 0016/0017/0018): opt-in; default keeps every pre-P8 behaviour unchanged.
     # Values that could contain user-supplied data (login, account, hostname) are never echoed in errors (review L8).
     deployment_mode: DeploymentMode = "local"

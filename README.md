@@ -481,6 +481,13 @@ Set in `.env` (validated at startup - a bad value stops the app with a clear mes
 | `DEPLOYMENT_MODE` | `local` | `local` (default) or `private_cloud`; see [Private single-user cloud deployment](#private-single-user-cloud-deployment-p8-optional) |
 | `SSO_MODE` | `off` | `off` or `tailscale`; `tailscale` only allowed in `private_cloud` |
 | `SSO_ALLOWED_LOGIN` / `SSO_ACCOUNT` / `PUBLIC_HOSTNAME` | empty | Required in `private_cloud`; see cloud deployment section above |
+| `ANSWER_CACHE` | `false` | When `true`, enables the exact-match answer cache (P9): a repeated question in an unchanged workspace is served from the cache with zero model calls. The cache is scoped per workspace and is invalidated automatically on any upload, delete or clear. Off by default; see note below. |
+
+**Answer cache (`ANSWER_CACHE=true`).** The cache stores the answer text, citations and trust score together, so a cache hit carries the full fact-check result — the trust score is never dropped on a hit. The match is exact (case-folded, whitespace-collapsed) with no fuzzy or semantic matching. The cache key includes the workspace id and a document-set version that is bumped on every change, so a re-uploaded or deleted document immediately invalidates cached answers for that workspace. In server mode (Postgres), entries expire after 24 hours. Local mode relies on the version bump; invalidated entries are not physically removed from SQLite (they become unreachable dead rows — SPEC-GAP-145). Keep `ANSWER_CACHE=false` if you are frequently updating documents, or if answer freshness matters more than speed.
+
+**Per-request usage monitoring (P9).** Every `ask` and `upload` request now records the number of model calls and the total input and output token counts for that request. The totals are written to the structured JSON logs as `ask.usage` and `upload.usage` events (fields: `calls`, `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_hit`). They are also returned in the `usage` field of the `AskResult` and `UploadResult` objects when the pipeline is used directly. The HTTP API response shape is unchanged (the `usage` field is additive and backward-compatible). Token counts are 0 when the provider does not return usage data (the `claude_code` subscription CLI path, or any fake/test client); they are never fabricated.
+
+**Prompt caching.** The `anthropic` and `bedrock` providers set Anthropic `cache_control` breakpoints on the large static prefix (system prompt) so repeated-context calls can read from the cache rather than re-sending the full prefix. This reduces input tokens on those providers with no change to outputs. The `claude_code` subscription path is not affected (SPEC-GAP-130): the subscription CLI does not currently accept `cache_control` input.
 
 Product tuning (models, chunk size, thresholds, prompt versions) lives in [`src/config.py`](src/config.py).
 **Subscription mode is for your own use** and is the default (`DEPLOYMENT_MODE=local`). The `private_cloud` mode (P8) adds HTTPS and SSO via Tailscale; see below. Deployments serving other people need an API key under Anthropic's terms (ADR 0016).
@@ -508,6 +515,7 @@ trustrag/
 │   ├── state.py              # SQLite caches and cross-process rate limit
 │   ├── observability.py      # JSON logs with request IDs, stage timings, metrics
 │   ├── safety.py             # Sanitising, escaping, normalising, safe rendering
+│   ├── answer_cache.py       # Exact-match per-workspace answer cache (P9, off by default)
 │   ├── deployment.py         # ADR 0016 runtime check (private_cloud only)
 │   ├── sso.py                # Trusted-header SSO: identity extraction + TrustedHeaderLogin
 │   ├── web_security.py       # Pure ASGI security-headers + Origin-check middleware
@@ -558,7 +566,7 @@ injection scanner that fails closed, escaping of all text inside prompt tags, ve
 rendering (no images or link targets from the model), private workspaces, localhost-only defaults, an optional
 password and API key, cross-process usage limits, hash-locked dependencies and digest-pinned images.
 
-The full analysis - attackers, 82 attacks with their mitigations and the tests that prove them, and what is **not**
+The full analysis - attackers, 87 attacks with their mitigations and the tests that prove them, and what is **not**
 defended against - is in [`THREAT_MODEL.md`](THREAT_MODEL.md). To report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 
 ---

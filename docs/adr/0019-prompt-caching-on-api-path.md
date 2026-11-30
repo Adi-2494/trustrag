@@ -1,6 +1,6 @@
 # 0019 - Prompt caching (`cache_control`) on the API-key path only
 
-**Status:** Proposed (P9)
+**Status:** Accepted (P9) — approved by the human 2026-11-30
 
 ## Context
 Every answer and fact-check re-sends a large, static prefix: the system prompt plus the retrieved
@@ -38,3 +38,13 @@ To be produced at build/verify: a unit test shows `_call_api` sets `cache_contro
 and that the `claude_code` path has none; `make eval` (human gate) shows unchanged answer and trust quality.
 Token-saving numbers are measured, not claimed. **Not verified** at proposal time: CLI `cache_control` support
 (SPEC-GAP-130), real token deltas.
+
+### As built (P9)
+
+Implemented in `src/llm.py`: `_build_cached_blocks(system, prompt)` converts the system prompt and user content to
+Anthropic block form and sets a `cache_control: {"type": "ephemeral"}` breakpoint on the static prefix; `_call_api`
+uses it for the `anthropic` / `bedrock` providers and returns `cache_read_input_tokens` from `response.usage`
+alongside input/output tokens. The `claude_code` path in `call_claude` never calls `_call_api`, so the subscription
+CLI is unchanged (SPEC-GAP-130 still open — assume NO). Tests: `tests/test_llm_caching.py`
+(`test_api_path_sets_cache_control_breakpoints`, `test_claude_code_path_has_no_cache_control`). Real token-saving
+deltas still require a `make eval` run (human gate) and are not asserted here.
