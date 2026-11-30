@@ -6,10 +6,14 @@ TrustRAG HTTP API - a thin layer over `TrustRAGService`.
 Workspace ids are random 128-bit values that act as capabilities: only someone who holds the id can read or
 change that workspace. Set API_KEY to require an X-API-Key header on every call (do this before exposing
 the API beyond localhost).
+
+In `private_cloud` deployment mode the API refuses to start: the cloud shape uses only the in-process
+service via the Streamlit UI (ADR 0016, plan section 2.4). The identity header is never read by the API.
 """
 
 import hmac
 import math
+import os
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Annotated
@@ -22,12 +26,21 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from src import config
 from src.accounts import LoginFailed, LoginRateLimited
-from src.llm import LLMError
-from src.loader import LoaderError
-from src.models import AskResult, SessionInfo, UploadResult, WorkspaceList
-from src.observability import METRICS, event, request_id_var, setup_logging
-from src.service import NotAuthenticated, TrustRAGService, UploadRejected, WorkspaceLimitReached
-from src.state import StorageUnavailable
+
+# Refuse to start in private_cloud mode (ADR 0016, plan 2.4).
+# Read from environment at import time so that monkeypatch.setenv works in tests.
+_deployment_mode = os.environ.get("DEPLOYMENT_MODE", "local")
+if _deployment_mode == "private_cloud":
+    raise RuntimeError(
+        "The TrustRAG HTTP API cannot start in private_cloud deployment mode. "
+        "Use the cloud UI server (src.ui_server) instead."
+    )
+from src.llm import LLMError  # noqa: E402
+from src.loader import LoaderError  # noqa: E402
+from src.models import AskResult, SessionInfo, UploadResult, WorkspaceList  # noqa: E402
+from src.observability import METRICS, event, request_id_var, setup_logging  # noqa: E402
+from src.service import NotAuthenticated, TrustRAGService, UploadRejected, WorkspaceLimitReached  # noqa: E402
+from src.state import StorageUnavailable  # noqa: E402
 
 setup_logging(config.LOG_LEVEL)
 app = FastAPI(

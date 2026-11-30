@@ -6,6 +6,29 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Private single-user cloud deployment (P8, opt-in):** `DEPLOYMENT_MODE=private_cloud` deploys TrustRAG on an
+  Oracle Always Free VM with HTTPS and SSO at zero extra cost. `tailscale serve` terminates TLS on the owner's
+  `*.ts.net` name and injects the `Tailscale-User-Login` identity header; a new ASGI middleware
+  (`src/web_security.py`) adds security headers and enforces a strict byte-exact Origin check; `src/ui_server.py`
+  wraps the Streamlit app under uvicorn with the middleware and a startup lifespan that enforces the single-account
+  rule; `src/sso.py` extracts and validates the identity and maps it to the one admin-created P6 account via
+  `Authenticator.start_session` (SSO sessions are ordinary P6 session rows). `src/deployment.py` enforces ADR 0016
+  runtime rules: forbidden environment variables, single enabled account, refusal of `streamlit run` in private mode.
+  `api/main.py` refuses to start in `private_cloud`. The subscription token stays a root-managed 0400 file on the VM
+  (not an environment variable). Settings (`DEPLOYMENT_MODE`, `SSO_MODE`, `SSO_ALLOWED_LOGIN`, `SSO_ACCOUNT`,
+  `PUBLIC_HOSTNAME`, `SSO_DIAGNOSTICS`) are validated at startup and default to `local` / `off`, so every pre-P8
+  behaviour is unchanged. No new Python dependencies. See ADRs 0016-0018 and `docs/deploy/oracle-tailscale.md`.
+- `docker-compose.cloud.yml` with one `trustrag` service on a dedicated network, loopback-only port `127.0.0.1:7861`,
+  uvicorn `--no-proxy-headers`, and a read-only token mount from a path outside the repo.
+- `.env.cloud.example` with safe placeholder values and a comment that the token is a file, never a variable.
+- Runbook `docs/deploy/oracle-tailscale.md` covering VM creation, Tailscale setup, token management, build, first
+  account, serve, verification steps V1-V9 (incl. V3b, V3c), and operations (upgrade, rotation, backup, teardown).
+- **Threat model (P8 draft):** rows 64-82 for cloud deployment threats; new actors (tailnet device / identity
+  holder, web page in the owner's browser, cloud provider account holder); new asset (owner's tailnet identity);
+  row 5 extended for private cloud; known limits updated: "Plain HTTP in local shapes; HTTPS only in the P8 cloud
+  setup", "A compromised host" extended to the VM and any local process that can reach `127.0.0.1:7861`,
+  "Subscription mode for other people" references ADR 0016.
+
 - **Server mode for several API hosts (P7, opt-in):** `VECTOR_STORE=pgvector` with `STATE_BACKEND=redis`, plus
   `DATABASE_URL` and `REDIS_URL`. Documents, accounts, sessions, workspace ownership and the scan and OCR caches (24 h
   TTL) live in PostgreSQL with pgvector; rate-limit counters live in a Redis-protocol server (Valkey in compose), so

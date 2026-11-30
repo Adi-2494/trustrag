@@ -17,7 +17,7 @@ import hashlib
 import json
 import time
 from collections.abc import Callable
-from typing import Protocol
+from typing import Protocol, cast
 
 from src import config, retrieval, state
 from src.chunker import chunk_pages
@@ -58,6 +58,12 @@ class LoginProvider(Protocol):
     def login(self, raw_body: bytes, client_key: str | None) -> SessionInfo: ...
 
 
+class IdentityLoginProvider(Protocol):
+    """Duck-typed protocol for the SSO identity login (TrustedHeaderLogin or a fake in tests)."""
+
+    def login_identity(self, identity: str) -> SessionInfo: ...
+
+
 class TrustRAGService:
     def __init__(
         self,
@@ -65,6 +71,7 @@ class TrustRAGService:
         llm: LLMClient | None = None,
         authenticator: Authenticator | None = None,
         password_login: LoginProvider | None = None,
+        identity_login: object | None = None,
     ) -> None:
         if store is None:
             from src import storage  # imported lazily: ChromaDB / psycopg are heavy and fakes don't need them
@@ -74,6 +81,7 @@ class TrustRAGService:
         self.llm: LLMClient = llm or call_claude
         self._authenticator = authenticator
         self._password_login = password_login
+        self._identity_login = identity_login
 
     # ------------------------------------------------------------------ accounts
     @property
@@ -93,6 +101,29 @@ class TrustRAGService:
             # _authenticator None: PasswordLogin builds its own SessionAuthenticator
             self._password_login = PasswordLogin(self._authenticator)
         return self._password_login
+
+    @property
+    def _identity_login_provider(self) -> object:
+        """Lazily built `TrustedHeaderLogin` for private_cloud SSO (P8, ADR 0017)."""
+        if self._identity_login is None:
+            from src.sso import TrustedHeaderLogin
+
+            self._identity_login = TrustedHeaderLogin(self.authenticator)
+        return self._identity_login
+
+    def login_trusted_identity(self, identity: str) -> SessionInfo:
+        """Sign in via the trusted identity header (private_cloud SSO only).
+
+        Delegates to `TrustedHeaderLogin.login_identity`.  Raises `IdentityRefused` on failure.
+        """
+        from src.sso import TrustedHeaderLogin
+
+        provider = self._identity_login_provider
+        if isinstance(provider, TrustedHeaderLogin):
+            return provider.login_identity(identity)
+        # Fallback for injected fakes that implement the duck-typed IdentityLoginProvider protocol.
+        # Cast lets mypy resolve `.login_identity` without an `object` attribute error.
+        return cast(IdentityLoginProvider, provider).login_identity(identity)
 
     def _principal(self, session: str | None) -> Principal | None:
         """None for an anonymous caller (no token); NotAuthenticated for any token that does not resolve."""

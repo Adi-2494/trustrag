@@ -98,3 +98,14 @@ Read while planning: `docs/adr/0007-subscription-mode-for-local-use.md`, `docs/S
 grep), `src/accounts.py`, `src/state.py` (grep `list_accounts`, `create_account`).
 Not verified: Anthropic's terms for subscription use on a cloud VM (human decision); the exact ASGI lifespan
 behaviour of the cloud UI server (ADR 0018, SPEC-GAP-097). Tests are planned in `docs/phases/p8-plan.md` section 3.3.
+
+**As built (P8, T5):** `DEPLOYMENT_MODE` (`local`/`private_cloud`) and the private-mode settings rules live in
+`src/settings.py` / `src/config.py`. The runtime single-account rule and the forbidden-environment-variable check are
+in `src/deployment.py` (`check_private_mode()`, `DeploymentRefused`, `SERVED_BY_UI_SERVER`), enforced at the four
+fail-closed points: the UI-server lifespan (`src/ui_server.py`), every SSO sign-in (`src/sso.py`
+`TrustedHeaderLogin.login_identity` re-checks the rule), the admin CLI `create` (`src/accounts.py`), and `app.py`
+itself (refuses to render without the in-process marker). `api/main.py` refuses to start in `private_cloud`.
+Refusal messages are fixed sentences that name no value (`config.PRIVATE_MODE_REFUSAL` and the `DeploymentRefused`
+messages). Covered by `tests/test_deployment_mode.py` (mode validation, zero/two accounts, wrong/disabled account,
+forbidden env vars, API/CLI refusals, `app.py` marker guard) and `tests/test_sso.py`
+(`test_sso_login_rechecks_single_account_rule`). The ADR 0007 cross-reference note is a human-gate docs item.

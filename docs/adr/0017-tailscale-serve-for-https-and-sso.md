@@ -136,3 +136,18 @@ descriptions), `streamlit/web/server/starlette/starlette_websocket.py` (`_gather
 `_is_origin_allowed` allows a missing Origin), `streamlit/web/server/server_util.py` (`is_url_from_allowed_origins`
 list includes localhost and 127.0.0.1). Versions: streamlit 1.66.1, fastapi 0.162.0, starlette 1.10.0, uvicorn
 0.54.0. Not verified: every Tailscale behaviour listed in Context.
+
+**As built (P8, T5):** The trusted-identity sign-in is `src/sso.py`: `identity_from_headers` reads only `get_all`
+(never `[]`/`.get()`), requires exactly one value and validates the charset/length; `TrustedHeaderLogin.login_identity`
+compares the lower-cased login against `SSO_ALLOWED_LOGIN` with `hmac.compare_digest`, applies the ADR 0016
+single-account rule, and calls `Authenticator.start_session` (no account is ever created by sign-in). The header name
+is the code constant `config.SSO_IDENTITY_HEADER = "Tailscale-User-Login"`. `TrustRAGService.login_trusted_identity`
+delegates to it; `app.py` runs the identity gate in `SSO_MODE=tailscale` and is unchanged with `SSO_MODE=off`. The
+HTTPS/Origin/security-header layer is `src/web_security.py` (`SecurityMiddleware`) wired in `src/ui_server.py`, which
+also sets `STREAMLIT_SERVER_ENABLE_CORS=false` so the middleware is the sole Origin gate (resolved SPEC-GAP-138).
+`config.SECURITY_HEADERS` sets HSTS `max-age=31536000` (no `includeSubDomains`, no `preload`), `X-Frame-Options:
+DENY`, `Content-Security-Policy: frame-ancestors 'none'` and the rest; no full CSP, as decided. The optional
+diagnostic route `GET /_trustrag/identity` exists only with `SSO_MODE=tailscale` and `SSO_DIAGNOSTICS=true`. The
+API never reads the identity header. Covered by `tests/test_sso.py`, `tests/test_web_security.py`,
+`tests/test_ui_sso.py` and `tests/test_ui_server.py`. The VM verification steps (V1-V9), which test that `tailscale
+serve` strips forged identity headers, remain a human gate before `SSO_MODE` is switched on.

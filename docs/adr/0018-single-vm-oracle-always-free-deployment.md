@@ -96,3 +96,18 @@ Read: `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `.gitignore`, `.env.e
 before Streamlit's internal middleware") and `streamlit/starlette.py` ("Run with uvicorn"). Ran: `uname -m` → `arm64`.
 Not verified: Oracle free-tier limits, idle reclamation and capacity; OCI Vault free quota; the latest CI arm64 build
 result; `st.App` parity; the container `appuser` uid.
+
+**As built (P8, T5):** The cloud shape is `docker-compose.cloud.yml` (one `trustrag` service, `build: .`, command
+`uvicorn src.ui_server:app --host 0.0.0.0 --port 7860 --no-proxy-headers`, publishing `127.0.0.1:7861:7860` only, on
+the dedicated `trustrag-cloud` network, with `DEPLOYMENT_MODE=private_cloud`/`SSO_MODE=tailscale`/`ACCOUNTS_ENABLED`/
+`VECTOR_STORE=chroma`/`STATE_BACKEND=sqlite` set explicitly) plus `.env.cloud.example` and the runbook
+`docs/deploy/oracle-tailscale.md`. `src/ui_server.py` builds `st.App("app.py", ...)` with the security middleware and
+the lifespan check (the `st.App`-parity question of SPEC-GAP-097 was resolved by T3a, with `STREAMLIT_SERVER_ENABLE_
+CORS=false` set in `ui_server.py`, SPEC-GAP-138). Storage is local ChromaDB + SQLite on the named volume
+`trustrag-cloud-data`. The subscription token stays the read-only mounted file
+`${TRUSTRAG_TOKEN_FILE:-/etc/trustrag/claude_token}:/run/secrets/claude_code_oauth_token:ro`, with no secret in the
+file, the environment or the image. `test_docker_and_ci_use_pins` (`tests/test_security.py`) extends to this file.
+Covered by `tests/test_cloud_deploy.py` (loopback-only publish, single service, dedicated network, port differs from
+every default-compose port, token mounted read-only from outside `$HOME`/repo, no secret env, runbook coverage,
+no pipe-to-shell, commit-SHA checkout). The VM-only checks (V1-V9), free-tier size, Docker version and the
+container uid remain human verification steps recorded in `docs/phases/p8-report.md`.

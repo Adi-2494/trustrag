@@ -1,5 +1,8 @@
 """
 Local password accounts, server-side sessions and the admin CLI (ADR 0011).
+P8: in `private_cloud` mode the CLI `create` command is refused when any account already exists
+(ADR 0016, SPEC-GAP-128: a concurrent race is accepted, as two accounts make every runtime check
+refuse, failing closed).
 
 Why this shape: `SessionAuthenticator` is the only thing the service knows about sessions (the `Authenticator`
 protocol), so P8 SSO can add another login class that calls the same `start_session`. `PasswordLogin` implements the
@@ -21,6 +24,7 @@ import getpass as _getpass_module
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
 import sys
@@ -50,6 +54,28 @@ __all__ = [
 
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{1,512}")  # what secrets.token_urlsafe produces; anything else is not ours
 _GLOBAL_KEY = "global"
+
+# P8: private_cloud mode allows only one account (ADR 0016, SPEC-GAP-128).
+# A second `create` call is refused with a fixed sentence; the check uses list_accounts()
+# so a concurrent race (two simultaneous creates) could both pass, but the result (two accounts)
+# makes every SSO runtime check refuse — it fails closed. `src/state.py` is unchanged.
+PRIVATE_MODE_MAX_ACCOUNTS = 1
+_PRIVATE_MODE_SECOND_ACCOUNT_REFUSAL = (
+    "private_cloud mode allows only one account; use 'set-password' to change the existing account's password."
+)
+
+
+def _refuse_second_account_in_private_mode() -> None:
+    """Refuse the CLI 'create' command when private_cloud already has an account (ADR 0016).
+
+    Reads DEPLOYMENT_MODE from the environment at call time so monkeypatch.setenv works in tests.
+    """
+    deployment_mode = os.environ.get("DEPLOYMENT_MODE", "local")
+    if deployment_mode != "private_cloud":
+        return
+    existing = state.list_accounts()
+    if existing:
+        raise AccountError(_PRIVATE_MODE_SECOND_ACCOUNT_REFUSAL)
 
 
 class LoginFailed(Exception):
@@ -340,6 +366,7 @@ def main(
         if args.command in ("create", "set-password"):
             password = _read_password(args.password_stdin, getpass, stdin)
             if args.command == "create":
+                _refuse_second_account_in_private_mode()  # P8: no second account in private_cloud
                 create_account(args.username, password)
                 print("Account created.")
             else:

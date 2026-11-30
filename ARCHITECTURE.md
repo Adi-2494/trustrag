@@ -465,6 +465,12 @@ related threats are in [`THREAT_MODEL.md`](THREAT_MODEL.md).
 | One container | `docker run ... trustrag` | local use without a Python setup |
 | API + UI | `docker compose up` | separate backend; other clients can use the API |
 | Server mode, two API containers | `docker compose --profile server up -d --build postgres redis api-server-1 api-server-2` (plus `ACCOUNTS_ENABLED=true` in `.env.server`; the default `api`/`ui` have no profile and are not started this way) | several API containers sharing documents, accounts and rate limits (P7) |
+| Private single-user cloud (P8) | `docker compose -f docker-compose.cloud.yml up -d`, reached only through `tailscale serve` over HTTPS | one owner, one VM, Claude subscription over the tailnet; HTTPS and SSO at $0 (ADR 0016/0017/0018) |
+
+The first four shapes run with `DEPLOYMENT_MODE=local` (the default) and `SSO_MODE=off`: every v1.0/P6/P7 behaviour,
+file and command is unchanged. The private single-user cloud shape sets `DEPLOYMENT_MODE=private_cloud` and
+`SSO_MODE=tailscale`; it is described in [Cloud reference setup (P8)](#cloud-reference-setup-p8). In that shape the
+FastAPI API is not run (`api/main.py` refuses to start in `private_cloud`), so only the Streamlit UI is served.
 
 In every shape, accounts are off unless `ACCOUNTS_ENABLED=true`, and accounts are created with
 `python -m src.accounts create <username>`, run as the service user so the 0600 state file keeps its owner (in server
@@ -513,3 +519,73 @@ passwords and sets `TRUSTRAG_TEST_DATABASE_URL` / `TRUSTRAG_TEST_REDIS_URL`, so 
 instead of skipping. Each server test gets its own schema `test_<32 hex>` and key prefix `trustrag-test:<32 hex>:`,
 dropped afterwards only if they match those patterns and the test URL differs from `DATABASE_URL`. The two-container
 integration test is not run in CI.
+
+## Cloud reference setup (P8)
+
+The private single-user cloud shape runs TrustRAG on one Oracle Cloud "Always Free" Ampere A1 (ARM) VM, reachable
+only by the owner's own tailnet devices, serving HTTPS and SSO at $0 (no paid services, no domain, no Anthropic API
+key). It uses the owner's Claude subscription over the tailnet, which ADR 0016 treats as "the subscriber's own use"
+in the sense of ADR 0007. The decisions are recorded in ADR 0016 (provider policy by deployment mode), ADR 0017
+(HTTPS and SSO through `tailscale serve`) and ADR 0018 (the VM, one container, local storage, root-managed secret
+files). The runbook with the manual steps and VM verification is `docs/deploy/oracle-tailscale.md`; deployment is
+performed by the human (the VM, Tailscale and OCI steps are out of Claude's hands).
+
+```mermaid
+flowchart LR
+    subgraph owner["Owner's tailnet devices"]
+        B[Browser]
+    end
+    subgraph vm["OCI Always Free A1 VM (no public ingress after setup)"]
+        TS[tailscaled, node tagged tag:trustrag<br/>tailscale serve HTTPS :443 on name.tailnet.ts.net<br/>terminates TLS, adds trusted identity header]
+        subgraph c["container trustrag (docker-compose.cloud.yml, network trustrag-cloud)"]
+            MW[SecurityMiddleware<br/>security headers + byte-exact Origin check]
+            ST[st.App app.py<br/>identity gate -> TrustedHeaderLogin]
+            SVC[TrustRAGService in-process]
+        end
+        VOL[(volume: ChromaDB + SQLite state)]
+        TOK[/etc/trustrag/claude_token 0400/]
+    end
+    B -- "WireGuard (tailnet)" --> TS
+    TS -- "http://127.0.0.1:7861 (host loopback publish)" --> MW --> ST --> SVC
+    SVC --> VOL
+    TOK -. "read-only bind mount" .-> SVC
+    SVC -- "claude CLI (subscription)" --> Claude[(Claude)]
+```
+
+### Who does what
+
+| Layer | Responsibility |
+|---|---|
+| `tailscale serve` (host) | Terminates TLS on the `*.ts.net` name with a Tailscale-issued certificate; proxies HTTPS to `http://127.0.0.1:7861`; adds the trusted identity header (`Tailscale-User-Login`) for the owner's user devices, and none for requests from the VM's own tagged node. No plain-HTTP listener and no Funnel. |
+| Compose (`docker-compose.cloud.yml`) | One `trustrag` service on its own `trustrag-cloud` network, publishing `127.0.0.1:7861:7860` only (a loopback port no other shape uses, so a default compose started by mistake is never what serve proxies). No API container, no server-profile services. |
+| `src/ui_server.py` | Runs Streamlit as `st.App("app.py", ...)` under uvicorn (`uvicorn src.ui_server:app --no-proxy-headers`). Wraps it in `SecurityMiddleware`; a startup lifespan sets the in-process marker `deployment.SERVED_BY_UI_SERVER = True` and calls `deployment.check_private_mode()`; it also sets `STREAMLIT_SERVER_ENABLE_CORS=false` so the middleware is the sole Origin gate (resolved SPEC-GAP-138). |
+| `src/web_security.py` (`SecurityMiddleware`) | Pure ASGI middleware. Adds `config.SECURITY_HEADERS` to every HTTP response without overriding a header Streamlit already set; refuses an `Origin` that is not byte-for-byte `https://<PUBLIC_HOSTNAME>` (no case folding, no trailing dot, no explicit port, `null` refused, more than one `Origin` header refused) with a fixed `403 {"detail":"Forbidden."}` (HTTP) or a `websocket.close` before accept (WebSocket); passes lifespan scopes through; raises on any unknown scope type; never echoes Origin or Host. |
+| `src/sso.py` (`TrustedHeaderLogin`) | Identity gate. `identity_from_headers` reads the header only through `get_all` (never `[]`/`.get()`), requires exactly one value, and validates ASCII-printable/length. `TrustedHeaderLogin.login_identity` compares the lower-cased login against the single `SSO_ALLOWED_LOGIN` with `hmac.compare_digest`, re-checks the single-account rule, and maps it to the one admin-created `SSO_ACCOUNT` via the existing `Authenticator.start_session`. No account is ever created by sign-in. The identity value is never logged or returned; logs carry a `RefusalReason` enum only. |
+| `src/deployment.py` | `check_private_mode()` enforces the ADR 0016 runtime rule: exactly one enabled account whose username equals `SSO_ACCOUNT`, and none of the forbidden environment variables set (`CLAUDE_CODE_OAUTH_TOKEN`, `TRUSTRAG_API_URL`, `API_KEY`, plus `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` with `claude_code`). No-op in `local` mode. |
+
+### Modes and guards
+
+`DEPLOYMENT_MODE` is `local` (default) or `private_cloud`. `SSO_MODE=tailscale` is allowed only in `private_cloud`;
+`private_cloud` also requires accounts on and local backends (ChromaDB + SQLite). The runtime single-account check
+runs at four fail-closed points (ADR 0016): the UI-server lifespan, every SSO sign-in, the admin CLI `create`, and
+`app.py` itself — which refuses to render in `private_cloud` unless the in-process marker set by `src/ui_server.py`
+is true, so `streamlit run app.py` (the Dockerfile CMD) can never serve private mode without the middleware and the
+lifespan check. The FastAPI API refuses to start in `private_cloud` and never reads the identity header in any mode.
+
+### Secrets and storage
+
+The Claude subscription token is a root-managed `0400` file on the VM (default `/etc/trustrag/claude_token` inside a
+`0700` root-owned directory), bind-mounted read-only at `/run/secrets/claude_code_oauth_token` exactly as in the
+local shapes. Nothing secret is in the image, the repo, `.env.cloud`, the container environment or `docker inspect`.
+Documents and sessions live in local ChromaDB + SQLite WAL on a named Docker volume; backups are manual, over the
+tailnet, and never include `/etc/trustrag`.
+
+### Accepted deviations
+
+- **No HTTP listener instead of HTTP-to-HTTPS redirects** (SPEC-GAP-095): nothing listens on plain HTTP; `tailscale
+  serve` terminates TLS on the `ts.net` name. A client that tries plain HTTP simply fails to connect rather than
+  being redirected.
+- **Root-owned token file instead of a platform secret store** (SPEC-GAP-104): the subscription token is a
+  root-managed `0400` file on the VM rather than OCI Vault (which would need the OCI CLI/SDK and an instance-principal
+  policy on the host). P8-AC4 is met in substance — secrets never in the image, repo or container environment — but
+  not literally. The human accepted this deviation at the P8 gate (2026-11-06).

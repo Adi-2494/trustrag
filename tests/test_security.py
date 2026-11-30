@@ -404,6 +404,18 @@ def test_docker_and_ci_use_pins():
     env_text = str(job.get("env", "")) + str([step.get("env", "") for step in job["steps"]])
     assert "TRUSTRAG_TEST_DATABASE_URL" in env_text and "TRUSTRAG_TEST_REDIS_URL" in env_text
 
+    # P8 (threat 16 extended): docker-compose.cloud.yml must also pin any non-local image by digest.
+    # The cloud compose uses only the locally-built 'trustrag:latest' image, so there are no third-party
+    # images to pin; this assertion verifies that no unpinned external image was accidentally introduced.
+    cloud_compose_path = Path("docker-compose.cloud.yml")
+    assert cloud_compose_path.exists(), "docker-compose.cloud.yml does not exist — devops must create it (P8-AC5)"
+    cloud_compose = yaml.safe_load(cloud_compose_path.read_text(encoding="utf-8"))
+    cloud_images = {name: svc["image"] for name, svc in cloud_compose["services"].items() if "image" in svc}
+    cloud_unpinned = {
+        n: i for n, i in cloud_images.items() if i != "trustrag:latest" and not re.search(r"@sha256:[0-9a-f]{64}$", i)
+    }
+    assert cloud_unpinned == {}, f"docker-compose.cloud.yml images not pinned by digest: {cloud_unpinned}"
+
 
 # ===========================================================================
 # P6 accounts (docs/phases/p6-plan.md section 4, threat rows 26-42; criterion P6-AC4)
@@ -1002,11 +1014,32 @@ def test_compose_redis_sets_maxmemory():
     assert "redis.conf" in mounted
 
 
+def _covers_env_server(lines: list[str]) -> bool:
+    """Return True when the lines of a .gitignore / .dockerignore cover .env.server.
+
+    Accepted forms (P7 used the literal; P8-H3 devops review replaced it with the broader glob
+    `.env.*` in .dockerignore, which still covers .env.server via fnmatch):
+      - literal line:  ".env.server"
+      - broader glob:  ".env.*"  (fnmatch: ".env.server" matches ".env.*")
+    """
+    import fnmatch as _fnmatch
+
+    for ln in lines:
+        if ln == ".env.server":
+            return True
+        # Accept a non-comment glob that covers .env.server
+        if not ln.startswith("#") and _fnmatch.fnmatch(".env.server", ln):
+            return True
+    return False
+
+
 def test_server_env_file_is_git_and_docker_ignored():
     """Threat 53, 61: `.env.server` and the secret files never enter git or the image; only placeholders are committed."""
     for ignore in (".gitignore", ".dockerignore"):
         lines = [ln.strip() for ln in Path(ignore).read_text(encoding="utf-8").splitlines()]
-        assert ".env.server" in lines, f"{ignore} does not ignore .env.server"
+        assert _covers_env_server(lines), (
+            f"{ignore} does not ignore .env.server (neither a literal line nor a matching glob was found)"
+        )
         assert any("secret" in ln and not ln.startswith("#") for ln in lines), (
             f"{ignore} does not ignore the secret files"
         )
