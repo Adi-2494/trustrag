@@ -1,0 +1,49 @@
+# TrustRAG cloud deployment: private single-user mode on Oracle Always Free + Tailscale.
+#
+# Start with:
+#   docker compose -f docker-compose.cloud.yml up -d
+#
+# Prerequisites (see docs/deploy/oracle-tailscale.md):
+#   - .env.cloud (copy from .env.cloud.example, fill SSO_ALLOWED_LOGIN / SSO_ACCOUNT / PUBLIC_HOSTNAME)
+#   - Token file at the path named by TRUSTRAG_TOKEN_FILE (default /etc/trustrag/claude_token), owned by the
+#     container uid, mode 0400, inside a 0700 root-owned directory.
+#
+# Security posture:
+#   - The app port is published on 127.0.0.1 only; tailscale serve proxies it over HTTPS.
+#   - No secrets in this file, in .env.cloud, or in the image.  The token is a file, never a variable.
+#   - Only this service is attached to the trustrag-cloud network; no other service joins it.
+#   - Funnel is explicitly forbidden; see the runbook (docs/deploy/oracle-tailscale.md).
+#   - Never run the default docker-compose.yml or bare docker run on this VM.
+
+services:
+  trustrag:
+    build: .
+    image: trustrag:latest
+    command: ["uvicorn", "src.ui_server:app", "--host", "0.0.0.0", "--port", "7860", "--no-proxy-headers"]
+    env_file: .env.cloud
+    environment:
+      DEPLOYMENT_MODE: private_cloud
+      SSO_MODE: tailscale
+      ACCOUNTS_ENABLED: "true"
+      VECTOR_STORE: chroma
+      STATE_BACKEND: sqlite
+      CHROMA_DIR: /app/chroma_db
+    volumes:
+      - trustrag-cloud-data:/app/chroma_db
+      - ${TRUSTRAG_TOKEN_FILE:-/etc/trustrag/claude_token}:/run/secrets/claude_code_oauth_token:ro
+    ports:
+      - "127.0.0.1:7861:7860"
+    networks:
+      - trustrag-cloud
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7860/_stcore/health')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+
+networks:
+  trustrag-cloud:
+
+volumes:
+  trustrag-cloud-data:

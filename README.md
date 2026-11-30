@@ -405,6 +405,58 @@ TRUSTRAG_IT_USERNAME=alice TRUSTRAG_IT_PASSWORD='<the password you set>' \
 - **No TLS inside the network** and the URLs are visible to `docker inspect` of the server API containers; see
   [THREAT_MODEL.md](THREAT_MODEL.md).
 
+### Private single-user cloud deployment (P8, optional)
+
+`DEPLOYMENT_MODE=private_cloud` deploys TrustRAG on a single Oracle Always Free VM with HTTPS and SSO, at zero extra
+cost. The owner accesses it from their own devices through a private [Tailscale](https://tailscale.com/) network
+(`tailscale serve` terminates TLS and injects an identity header; no public exposure, no Funnel, no domain purchase).
+
+**Two deployment modes:**
+
+| Mode | How to run | Access | LLM providers | Cost |
+|---|---|---|---|---|
+| `local` (default) | `streamlit run app.py` or `docker compose up` | localhost / Docker ports | all | as before |
+| `private_cloud` | `docker-compose.cloud.yml` with uvicorn + `src.ui_server` | tailnet devices only, HTTPS | `claude_code` only | $0 (Oracle Always Free + Tailscale free plan) |
+
+**Cloud shape (`docker-compose.cloud.yml`):**
+
+- One service `trustrag` running `src.ui_server:app` under uvicorn on `127.0.0.1:7861` (loopback only).
+- `tailscale serve` proxies `https://<name>.ts.net` to `http://127.0.0.1:7861`; it adds the
+  `Tailscale-User-Login` identity header and strips any forged copies.
+- `src/ui_server.py` wraps the Streamlit app with:
+  - `SecurityMiddleware` (ASGI): adds security headers to every response (HSTS, `X-Frame-Options: DENY`,
+    `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`,
+    `Content-Security-Policy: frame-ancestors 'none'`) and refuses cross-origin requests (HTTP 403 / WebSocket
+    close before accept).
+  - A startup lifespan that enforces the single-account rule (`deployment.check_private_mode()`).
+  - An optional diagnostic route `GET /_trustrag/identity` (only when `SSO_DIAGNOSTICS=true`).
+- The Claude subscription token is a root-managed 0400 file on the VM, mounted read-only; it is never an
+  environment variable and never appears in `docker inspect`.
+- Settings (non-secret) go in `.env.cloud` (copied from `.env.cloud.example`, git- and docker-ignored).
+- The FastAPI API (`api/main.py`) refuses to start in `private_cloud` mode.
+
+**SSO sign-in flow:** `tailscale serve` → `SecurityMiddleware` (Origin check) → `app.py` identity gate →
+`TrustedHeaderLogin` (allow-list, single-account rule, `Authenticator.start_session`) → ordinary P6 session row.
+SSO sessions are identical to password-based sessions: sha256-hashed tokens, idle 2 h / absolute 24 h.
+
+**Setup:** follow [`docs/deploy/oracle-tailscale.md`](docs/deploy/oracle-tailscale.md) (every step performed by
+the human; Claude never accesses the VM, cloud console or Tailscale admin).
+
+Required settings for `private_cloud` mode (all validated at startup):
+
+| Variable | Description |
+|---|---|
+| `DEPLOYMENT_MODE` | `private_cloud` |
+| `SSO_MODE` | `tailscale` |
+| `SSO_ALLOWED_LOGIN` | The owner's Tailscale login (email-like, ASCII printable, 3-254 chars) |
+| `SSO_ACCOUNT` | The P6 account username the login maps to (must match the one admin-created account) |
+| `PUBLIC_HOSTNAME` | The `name.tailnet.ts.net` hostname (lowercase, no scheme or port) |
+| `ACCOUNTS_ENABLED` | `true` |
+| `SSO_DIAGNOSTICS` | `false` (default); set `true` temporarily during the V3/V4/V9 verification steps only |
+
+**What is not in this mode:** multiple users, public access, Tailscale Funnel, the FastAPI API, server mode
+(Postgres/Valkey), a custom domain, or any paid service.
+
 ---
 
 ## ⚙️ Configuration
@@ -426,9 +478,19 @@ Set in `.env` (validated at startup - a bad value stops the app with a clear mes
 | `ACCOUNTS_ENABLED` | `false` | Per-user accounts and persistent workspaces; see [Accounts](#-accounts-optional) for the related settings |
 | `VECTOR_STORE` / `STATE_BACKEND` | `chroma` / `sqlite` | Local mode, or `pgvector` / `redis` together for server mode; see [Server mode](#-server-mode-optional-several-api-hosts) |
 | `DATABASE_URL` / `REDIS_URL` | empty | Server mode only; contain passwords, set in `.env.server` |
+| `DEPLOYMENT_MODE` | `local` | `local` (default) or `private_cloud`; see [Private single-user cloud deployment](#private-single-user-cloud-deployment-p8-optional) |
+| `SSO_MODE` | `off` | `off` or `tailscale`; `tailscale` only allowed in `private_cloud` |
+| `SSO_ALLOWED_LOGIN` / `SSO_ACCOUNT` / `PUBLIC_HOSTNAME` | empty | Required in `private_cloud`; see cloud deployment section above |
+| `ANSWER_CACHE` | `false` | When `true`, enables the exact-match answer cache (P9): a repeated question in an unchanged workspace is served from the cache with zero model calls. The cache is scoped per workspace and is invalidated automatically on any upload, delete or clear. Off by default; see note below. |
+
+**Answer cache (`ANSWER_CACHE=true`).** The cache stores the answer text, citations and trust score together, so a cache hit carries the full fact-check result — the trust score is never dropped on a hit. The match is exact (case-folded, whitespace-collapsed) with no fuzzy or semantic matching. The cache key includes the workspace id and a document-set version that is bumped on every change, so a re-uploaded or deleted document immediately invalidates cached answers for that workspace. In server mode (Postgres), entries expire after 24 hours. Local mode relies on the version bump; invalidated entries are not physically removed from SQLite (they become unreachable dead rows — SPEC-GAP-145). Keep `ANSWER_CACHE=false` if you are frequently updating documents, or if answer freshness matters more than speed.
+
+**Per-request usage monitoring (P9).** Every `ask` and `upload` request now records the number of model calls and the total input and output token counts for that request. The totals are written to the structured JSON logs as `ask.usage` and `upload.usage` events (fields: `calls`, `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_hit`). They are also returned in the `usage` field of the `AskResult` and `UploadResult` objects when the pipeline is used directly. The HTTP API response shape is unchanged (the `usage` field is additive and backward-compatible). Token counts are 0 when the provider does not return usage data (the `claude_code` subscription CLI path, or any fake/test client); they are never fabricated.
+
+**Prompt caching.** The `anthropic` and `bedrock` providers set Anthropic `cache_control` breakpoints on the large static prefix (system prompt) so repeated-context calls can read from the cache rather than re-sending the full prefix. This reduces input tokens on those providers with no change to outputs. The `claude_code` subscription path is not affected (SPEC-GAP-130): the subscription CLI does not currently accept `cache_control` input.
 
 Product tuning (models, chunk size, thresholds, prompt versions) lives in [`src/config.py`](src/config.py).
-**Subscription mode is for your own use;** deployments serving other people need an API key under Anthropic's terms.
+**Subscription mode is for your own use** and is the default (`DEPLOYMENT_MODE=local`). The `private_cloud` mode (P8) adds HTTPS and SSO via Tailscale; see below. Deployments serving other people need an API key under Anthropic's terms (ADR 0016).
 
 ---
 
@@ -452,12 +514,17 @@ trustrag/
 │   ├── generator.py verifier.py # Grounded answers; claim-level fact-check and trust score
 │   ├── state.py              # SQLite caches and cross-process rate limit
 │   ├── observability.py      # JSON logs with request IDs, stage timings, metrics
-│   └── safety.py             # Sanitising, escaping, normalising, safe rendering
+│   ├── safety.py             # Sanitising, escaping, normalising, safe rendering
+│   ├── answer_cache.py       # Exact-match per-workspace answer cache (P9, off by default)
+│   ├── deployment.py         # ADR 0016 runtime check (private_cloud only)
+│   ├── sso.py                # Trusted-header SSO: identity extraction + TrustedHeaderLogin
+│   ├── web_security.py       # Pure ASGI security-headers + Origin-check middleware
+│   └── ui_server.py          # Cloud UI server: st.App under uvicorn with middleware + lifespan
 ├── eval/                     # Evaluation corpus, injection benchmark, runner, results
 ├── tests/                    # Unit, property, security, architecture and replay tests (no API calls)
 ├── docs/adr/                 # Architecture decision records
 ├── ARCHITECTURE.md  THREAT_MODEL.md  SECURITY.md  CHANGELOG.md
-├── Dockerfile  docker-compose.yml  pyproject.toml  requirements*.lock  Makefile
+├── Dockerfile  docker-compose.yml  docker-compose.cloud.yml  pyproject.toml  requirements*.lock  Makefile
 └── .github/                  # CI (tests, lint, types, coverage, offline eval, multi-arch build), Dependabot
 ```
 
@@ -499,7 +566,7 @@ injection scanner that fails closed, escaping of all text inside prompt tags, ve
 rendering (no images or link targets from the model), private workspaces, localhost-only defaults, an optional
 password and API key, cross-process usage limits, hash-locked dependencies and digest-pinned images.
 
-The full analysis - attackers, 63 attacks with their mitigations and the tests that prove them, and what is **not**
+The full analysis - attackers, 87 attacks with their mitigations and the tests that prove them, and what is **not**
 defended against - is in [`THREAT_MODEL.md`](THREAT_MODEL.md). To report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 
 ---
@@ -542,7 +609,7 @@ defended against - is in [`THREAT_MODEL.md`](THREAT_MODEL.md). To report a vulne
 - [ ] User accounts and per-user persistent workspaces
 - [ ] Evaluation on public document QA benchmarks and an evaluation trend dashboard
 - [ ] Server-based vector store (pgvector) and Redis for multi-host deployments
-- [ ] Cloud deployment with HTTPS and SSO
+- [x] Cloud deployment with HTTPS and SSO (private single-user, Oracle Always Free + Tailscale, P8)
 
 ---
 

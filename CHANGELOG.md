@@ -6,6 +6,55 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Per-request usage monitoring (P9, S1).** Every `ask` and `upload` request now reports the total model-call count
+  and input / output token totals for that request. Totals are written to the structured JSON logs as `ask.usage` and
+  `upload.usage` events (`calls`, `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_hit`) and
+  surfaced on `AskResult.usage` / `UploadResult.usage` (additive `NotRequired` field — the HTTP API v1 schema is
+  unchanged). Token counts are 0 when the provider returns no usage data (`claude_code` CLI, fake clients); they are
+  never fabricated. A `contextvars`-based per-request accumulator in `src/observability.py` feeds from each
+  `call_claude` call without changing the `LLMClient` protocol.
+- **Offline efficiency counter (P9, S4).** `make eval-free` now also reports calls-per-answer and tokens-per-answer
+  over the existing eval corpus using the fake / replay client, so any future prompt or routing change can be shown
+  not to increase call-count. No network. The existing `make eval` (human gate) remains the quality proof.
+- **API-path prompt caching (P9, S2; `anthropic` / `bedrock` providers only).** `src/llm.py:_call_api` now sends the
+  system prompt as a block with an Anthropic `cache_control: {"type": "ephemeral"}` breakpoint, so repeated calls
+  with the same large static prefix read from Anthropic's server-side cache rather than re-sending the full prefix.
+  Outputs are identical; no change to the `LLMClient` protocol. The `claude_code` subscription CLI path is
+  unchanged — `cache_control` is not expressed through the CLI until SPEC-GAP-130 is resolved.
+- **Safe, off-by-default exact-match answer cache (P9, S3; `ANSWER_CACHE=false`).** A new module `src/answer_cache.py`
+  caches answers per `(workspace_id, docset_version, normalised_question)` using the existing `state.cache_*` seam
+  (new namespace `"answer"`) with no new dependency. A cache hit returns the stored answer **and** its `Verification`
+  atomically, so the trust score (B3) is preserved on every hit. The cache is invalidated on any upload, delete or
+  clear by bumping a per-workspace `docset_version` counter. Off by default; server mode inherits the existing 24 h
+  TTL. See ADR 0020 and README "Answer cache".
+- **Threat model (P9 draft):** rows 83-87 for the answer-cache security surface; new known limits (local-mode rows
+  not physically reclaimed, SPEC-GAP-145; non-atomic version bump, SPEC-GAP-144; prompt caching adds no new threat
+  surface). Needs human approval at the P9 phase gate.
+- No new Python dependencies in P9. The subscription path is unchanged.
+
+- **Private single-user cloud deployment (P8, opt-in):** `DEPLOYMENT_MODE=private_cloud` deploys TrustRAG on an
+  Oracle Always Free VM with HTTPS and SSO at zero extra cost. `tailscale serve` terminates TLS on the owner's
+  `*.ts.net` name and injects the `Tailscale-User-Login` identity header; a new ASGI middleware
+  (`src/web_security.py`) adds security headers and enforces a strict byte-exact Origin check; `src/ui_server.py`
+  wraps the Streamlit app under uvicorn with the middleware and a startup lifespan that enforces the single-account
+  rule; `src/sso.py` extracts and validates the identity and maps it to the one admin-created P6 account via
+  `Authenticator.start_session` (SSO sessions are ordinary P6 session rows). `src/deployment.py` enforces ADR 0016
+  runtime rules: forbidden environment variables, single enabled account, refusal of `streamlit run` in private mode.
+  `api/main.py` refuses to start in `private_cloud`. The subscription token stays a root-managed 0400 file on the VM
+  (not an environment variable). Settings (`DEPLOYMENT_MODE`, `SSO_MODE`, `SSO_ALLOWED_LOGIN`, `SSO_ACCOUNT`,
+  `PUBLIC_HOSTNAME`, `SSO_DIAGNOSTICS`) are validated at startup and default to `local` / `off`, so every pre-P8
+  behaviour is unchanged. No new Python dependencies. See ADRs 0016-0018 and `docs/deploy/oracle-tailscale.md`.
+- `docker-compose.cloud.yml` with one `trustrag` service on a dedicated network, loopback-only port `127.0.0.1:7861`,
+  uvicorn `--no-proxy-headers`, and a read-only token mount from a path outside the repo.
+- `.env.cloud.example` with safe placeholder values and a comment that the token is a file, never a variable.
+- Runbook `docs/deploy/oracle-tailscale.md` covering VM creation, Tailscale setup, token management, build, first
+  account, serve, verification steps V1-V9 (incl. V3b, V3c), and operations (upgrade, rotation, backup, teardown).
+- **Threat model (P8 draft):** rows 64-82 for cloud deployment threats; new actors (tailnet device / identity
+  holder, web page in the owner's browser, cloud provider account holder); new asset (owner's tailnet identity);
+  row 5 extended for private cloud; known limits updated: "Plain HTTP in local shapes; HTTPS only in the P8 cloud
+  setup", "A compromised host" extended to the VM and any local process that can reach `127.0.0.1:7861`,
+  "Subscription mode for other people" references ADR 0016.
+
 - **Server mode for several API hosts (P7, opt-in):** `VECTOR_STORE=pgvector` with `STATE_BACKEND=redis`, plus
   `DATABASE_URL` and `REDIS_URL`. Documents, accounts, sessions, workspace ownership and the scan and OCR caches (24 h
   TTL) live in PostgreSQL with pgvector; rate-limit counters live in a Redis-protocol server (Valkey in compose), so

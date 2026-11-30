@@ -30,7 +30,8 @@ Order chosen by risk: cheapest and most reversible first, paid infrastructure la
 | P5 | Public benchmark evaluation + eval trend report | draft |
 | P6 | User accounts and persistent workspaces | draft |
 | P7 | Server-based storage (pgvector, Redis) for multi-host | draft |
-| P8 | Cloud deployment with HTTPS and SSO | draft — blocked on human decisions |
+| P8 | Cloud deployment with HTTPS and SSO | planned — decisions made by the human 2026-11-06 (SPEC-GAP-007, -008, -010); plan `docs/phases/p8-plan.md` approved by the human 2026-11-06 (single-user only) |
+| P9 | Token and model-call efficiency | draft — plan `docs/phases/p9-plan.md`; framing confirmed by the human 2026-11-17 (SPEC-GAP-129) |
 
 ### P5 — Public benchmark evaluation + eval trend report
 
@@ -79,12 +80,54 @@ Acceptance criteria:
 
 ### P8 — Cloud deployment with HTTPS and SSO
 
-Goal: a deployable reference setup. Blocked until cloud provider, SSO provider and budget are decided
-(SPEC-GAP-007, -008). Until then only provider-neutral artefacts may be produced.
+Goal: a deployable reference setup. Decided by the human on 2026-11-06: Oracle Cloud "Always Free" Ampere A1 VM,
+$0 budget (SPEC-GAP-007); Tailscale free personal plan for SSO and HTTPS via `tailscale serve`, no public exposure
+(SPEC-GAP-008); subscription use only in a private single-user mode (SPEC-GAP-010, ADR 0016).
 
 Acceptance criteria (provisional):
 - P8-AC1: HTTPS only; HTTP redirects; security headers set.
 - P8-AC2: SSO login maps to P6 accounts.
-- P8-AC3: Cloud config uses an API-key provider; `claude_code` provider is refused (ADR 0007).
+- P8-AC3 (amended — decided by the human 2026-11-06 at the P8 gate): P8 deploys only a private single-user cloud
+  configuration that uses the owner's own subscription (`claude_code`), so no API key or paid service is needed.
+  Access is only through Tailscale with the trusted identity, exactly one account; startup refuses `claude_code` in
+  private cloud mode otherwise. Multi-user or public cloud deployment is out of scope for P8; if added later it must
+  use an API-key provider (`anthropic` or `bedrock`) and refuse `claude_code` (ADR 0007 as amended by ADR 0016).
 - P8-AC4: Secrets come from the platform's secret store, never from the image or repo.
 - P8-AC5: Deployment is reproducible from the repo plus documented manual steps; no step is done by Claude.
+
+### P9 — Token and model-call efficiency
+
+Goal (framing confirmed by the human 2026-11-17, SPEC-GAP-129): the target deployment is the P8 private
+single-user cloud on the owner's Claude subscription (`claude_code`), which is **flat-rate — there is no
+per-token dollar bill**. So P9 does **not** chase a dollar figure. P9 reduces the **number of tokens and the
+number of model calls per answer / per upload** — to stay within subscription usage / rate limits and improve
+latency — with **zero regression to answer quality or trust-score quality** and no regression to the v1.0
+baseline (B1–B9).
+
+Scope (draft; detail and verified "already done" findings in `docs/phases/p9-plan.md`):
+- Per-request efficiency monitoring: record and log model-call count and input/output token totals per request,
+  reusing the per-call metrics already in `src/llm.py`; fall back to call-count when the provider returns no usage.
+- Prompt caching (`cache_control`) on the **API-key path only** (`anthropic`/`bedrock`); the subscription CLI path
+  is left unchanged unless `cache_control` is shown expressible through it (SPEC-GAP-130).
+- A SAFE answer cache: exact-match, per-`(workspace, document-set version)`, invalidated on any upload/delete/clear,
+  off by default; a hit returns the stored answer **and** its fact-check. No embedding-similarity ("fuzzy") cache
+  (deferred, SPEC-GAP-132).
+- An offline (`make eval-free`) counter for calls-per-answer and tokens-per-answer.
+- Explicitly NOT in scope: moving `answer` work to Haiku or any routing change (ADR 0001 stands); the Batches API
+  (API-key-only, async, wrong fit); retrieval changes (ADR 0006 stands); new runtime dependencies.
+
+Acceptance criteria (draft):
+- P9-AC1: `ask` and `upload` record per-request model-call count and input/output token totals; the service
+  surfaces them to the in-process caller (via `AskResult.usage` from `src/models.py`) and logs them in the
+  `ask.usage` / `upload.usage` event; the HTTP API response body and OpenAPI schema stay v1-identical (B7
+  preserved — `usage` is NOT exposed on the HTTP response; see SPEC-GAP-143). When the provider returns no usage,
+  call-count is still correct and tokens are reported as 0 (never fabricated).
+- P9-AC2: On `anthropic`/`bedrock`, requests set `cache_control` breakpoints on the static system/document prefix;
+  the `claude_code` path is unchanged. Model outputs are identical to before.
+- P9-AC3: With `ANSWER_CACHE=true`, an exact repeat question in the same workspace is served from cache together
+  with its stored trust score; with the default `ANSWER_CACHE=false`, behaviour is identical to v1.0.
+- P9-AC4: Any upload, delete or clear invalidates the workspace's cached answers; the cache never serves an answer
+  across workspaces or accounts.
+- P9-AC5: `make eval-free` reports calls-per-answer and tokens-per-answer over the eval corpus with no network.
+- P9-AC6: No regression to B1–B9 and no regression to answer- or trust-quality; `make eval` (human gate) shows no
+  regression versus `eval/results/RESULTS.md`.

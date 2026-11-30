@@ -424,6 +424,64 @@ logged. `/metrics` exposes counters and stage timings in Prometheus format. Prom
 versions (`config.PROMPT_VERSIONS`) are also stored with every evaluation run, so a behaviour change can be
 traced to the prompt change that caused it.
 
+## Token and model-call efficiency (P9)
+
+P9 reduces the tokens and model calls spent per answer and per upload without touching answer or trust-score
+quality, and without regressing the v1.0 contract. The deployment it targets is the P8 private single-user cloud,
+whose `claude_code` subscription path is flat-rate: the goal is usage budget, not dollars (SPEC-GAP-129). Three
+additions, each behind an existing seam. Decisions: [ADR 0019](docs/adr/0019-prompt-caching-on-api-path.md) (prompt
+caching) and [ADR 0020](docs/adr/0020-safe-scoped-answer-cache.md) (answer cache). No new dependency.
+
+### Per-request usage monitoring
+
+Pre-P9 monitoring already recorded tokens and calls per purpose and globally (`METRICS`, the `llm.call` event); what
+was missing was a per-request (per-answer / per-upload) aggregate. A `contextvars` accumulator in `src/observability.py`
+(`start_usage` / `record_call_usage` / `read_usage`, the same pattern as `request_id_var`) now carries one request's
+totals. `call_claude` feeds it after every successful call with the real `input_tokens` / `output_tokens` /
+`cache_read_input_tokens`; when the provider returns no usage (the `claude_code` CLI, or a test `FakeLLM`) only the
+call count is recorded and tokens stay `0` — never fabricated. `TrustRAGService` calls `start_usage()` at the top of
+`ask` / `upload`, reads the accumulator at the end, and surfaces the totals two ways: on the in-process result
+(`AskResult.usage` / `UploadResult.usage`, a `NotRequired[CallUsage]` TypedDict of `calls`, `input_tokens`,
+`output_tokens`, `cache_read_input_tokens`, `cache_hit`), and in one summary log line per request (`ask.usage` /
+`upload.usage`). The scanner's parallel worker threads accumulate into the same bag through `in_current_context`
+(`copy_context` shares the object; the accumulator takes a lock). Upload counts its scan and OCR calls; a `_CountingLLM`
+wrapper counts calls for alternative clients that bypass `call_claude` without double-counting the real path.
+
+The **HTTP API stays v1-identical (B7)**: `usage` is exposed in-process and in the `ask.usage` / `upload.usage` logs
+only. `api/main.py` declares local `AskResult` / `UploadResult` TypedDicts (same component names, v1 fields only) as its
+`response_model`, so FastAPI strips `usage` from both the OpenAPI schema and the JSON response body; the service still
+returns the richer internal type (SPEC-GAP-131, SPEC-GAP-143).
+
+### Prompt caching on the API path
+
+`src/llm.py:_call_api` now sends the system prompt and user content in Anthropic block form with a `cache_control`
+`{"type": "ephemeral"}` breakpoint on the large static prefix (`_build_cached_blocks`), so `anthropic` / `bedrock`
+reuse the cached prefix across repeated calls at a large input-token discount with identical outputs. `_call_api`
+returns `cache_read_input_tokens` alongside the usual usage (mirroring what `src/claude_code.py` already reads). The
+`claude_code` subscription path never reaches `_call_api`, so it is **unchanged**: whether `cache_control` can be sent
+in through the Claude Code CLI is not verified, and prompt caching therefore helps API-key providers only until that is
+resolved (SPEC-GAP-130). There is no threat-model change: the breakpoints sit on the app's own static system prompt and
+document text stays tag-wrapped and escaped.
+
+### Safe, scoped answer cache
+
+`src/answer_cache.py` is an opt-in, **off-by-default** (`ANSWER_CACHE=false`, `src/settings.py` → `config.ANSWER_CACHE`)
+exact-match answer cache that reuses the existing `state.cache_*` seam (namespaces `"answer"` and `"docset"`), with no
+new store, interface or dependency. A key is `sha256(workspace_id \x00 docset_version \x00 normalised_question)`, where
+normalisation is **case-fold + whitespace collapse only** — no stemming, synonym or embedding-similarity match (the
+fuzzy variant is deferred, SPEC-GAP-132, -134). Because `workspace_id` is in the key and `service._authorize` runs
+before any cache read, an entry can never cross a workspace or account. `docset_version` is a per-workspace counter
+bumped by `answer_cache.bump_docset_version`, which `TrustRAGService` calls on every write (`upload`, `clear_documents`,
+`clear`); a bump moves every cached key off the current version, so any upload, re-index or deletion makes the old
+entries unreachable without a scan-and-delete, and no stale answer is served. A hit returns the stored `answer`
+**and** its stored `Verification` together, so the claim-by-claim trust score is preserved (B3) and a hit reports
+`cache_hit=True` with zero model calls. With the default off, behaviour is byte-for-byte the v1.0 baseline.
+
+Two residuals are accepted in writing: local-mode SQLite entries become key-unreachable after a version bump but are
+not physically reclaimed (SPEC-GAP-145; server mode has the 24 h TTL from `state_postgres`), and `bump_docset_version`
+is a non-atomic read-modify-write accepted for the single-user private cloud (SPEC-GAP-144) — even a duplicate bump
+still moves keys off the old version, so no stale or cross-workspace answer is served.
+
 ## Evaluation
 
 The evaluation suite (`eval/`) is a client of the pipeline modules. It is not part of the product and is not in the
@@ -465,6 +523,12 @@ related threats are in [`THREAT_MODEL.md`](THREAT_MODEL.md).
 | One container | `docker run ... trustrag` | local use without a Python setup |
 | API + UI | `docker compose up` | separate backend; other clients can use the API |
 | Server mode, two API containers | `docker compose --profile server up -d --build postgres redis api-server-1 api-server-2` (plus `ACCOUNTS_ENABLED=true` in `.env.server`; the default `api`/`ui` have no profile and are not started this way) | several API containers sharing documents, accounts and rate limits (P7) |
+| Private single-user cloud (P8) | `docker compose -f docker-compose.cloud.yml up -d`, reached only through `tailscale serve` over HTTPS | one owner, one VM, Claude subscription over the tailnet; HTTPS and SSO at $0 (ADR 0016/0017/0018) |
+
+The first four shapes run with `DEPLOYMENT_MODE=local` (the default) and `SSO_MODE=off`: every v1.0/P6/P7 behaviour,
+file and command is unchanged. The private single-user cloud shape sets `DEPLOYMENT_MODE=private_cloud` and
+`SSO_MODE=tailscale`; it is described in [Cloud reference setup (P8)](#cloud-reference-setup-p8). In that shape the
+FastAPI API is not run (`api/main.py` refuses to start in `private_cloud`), so only the Streamlit UI is served.
 
 In every shape, accounts are off unless `ACCOUNTS_ENABLED=true`, and accounts are created with
 `python -m src.accounts create <username>`, run as the service user so the 0600 state file keeps its owner (in server
@@ -513,3 +577,73 @@ passwords and sets `TRUSTRAG_TEST_DATABASE_URL` / `TRUSTRAG_TEST_REDIS_URL`, so 
 instead of skipping. Each server test gets its own schema `test_<32 hex>` and key prefix `trustrag-test:<32 hex>:`,
 dropped afterwards only if they match those patterns and the test URL differs from `DATABASE_URL`. The two-container
 integration test is not run in CI.
+
+## Cloud reference setup (P8)
+
+The private single-user cloud shape runs TrustRAG on one Oracle Cloud "Always Free" Ampere A1 (ARM) VM, reachable
+only by the owner's own tailnet devices, serving HTTPS and SSO at $0 (no paid services, no domain, no Anthropic API
+key). It uses the owner's Claude subscription over the tailnet, which ADR 0016 treats as "the subscriber's own use"
+in the sense of ADR 0007. The decisions are recorded in ADR 0016 (provider policy by deployment mode), ADR 0017
+(HTTPS and SSO through `tailscale serve`) and ADR 0018 (the VM, one container, local storage, root-managed secret
+files). The runbook with the manual steps and VM verification is `docs/deploy/oracle-tailscale.md`; deployment is
+performed by the human (the VM, Tailscale and OCI steps are out of Claude's hands).
+
+```mermaid
+flowchart LR
+    subgraph owner["Owner's tailnet devices"]
+        B[Browser]
+    end
+    subgraph vm["OCI Always Free A1 VM (no public ingress after setup)"]
+        TS[tailscaled, node tagged tag:trustrag<br/>tailscale serve HTTPS :443 on name.tailnet.ts.net<br/>terminates TLS, adds trusted identity header]
+        subgraph c["container trustrag (docker-compose.cloud.yml, network trustrag-cloud)"]
+            MW[SecurityMiddleware<br/>security headers + byte-exact Origin check]
+            ST[st.App app.py<br/>identity gate -> TrustedHeaderLogin]
+            SVC[TrustRAGService in-process]
+        end
+        VOL[(volume: ChromaDB + SQLite state)]
+        TOK[/etc/trustrag/claude_token 0400/]
+    end
+    B -- "WireGuard (tailnet)" --> TS
+    TS -- "http://127.0.0.1:7861 (host loopback publish)" --> MW --> ST --> SVC
+    SVC --> VOL
+    TOK -. "read-only bind mount" .-> SVC
+    SVC -- "claude CLI (subscription)" --> Claude[(Claude)]
+```
+
+### Who does what
+
+| Layer | Responsibility |
+|---|---|
+| `tailscale serve` (host) | Terminates TLS on the `*.ts.net` name with a Tailscale-issued certificate; proxies HTTPS to `http://127.0.0.1:7861`; adds the trusted identity header (`Tailscale-User-Login`) for the owner's user devices, and none for requests from the VM's own tagged node. No plain-HTTP listener and no Funnel. |
+| Compose (`docker-compose.cloud.yml`) | One `trustrag` service on its own `trustrag-cloud` network, publishing `127.0.0.1:7861:7860` only (a loopback port no other shape uses, so a default compose started by mistake is never what serve proxies). No API container, no server-profile services. |
+| `src/ui_server.py` | Runs Streamlit as `st.App("app.py", ...)` under uvicorn (`uvicorn src.ui_server:app --no-proxy-headers`). Wraps it in `SecurityMiddleware`; a startup lifespan sets the in-process marker `deployment.SERVED_BY_UI_SERVER = True` and calls `deployment.check_private_mode()`; it also sets `STREAMLIT_SERVER_ENABLE_CORS=false` so the middleware is the sole Origin gate (resolved SPEC-GAP-138). |
+| `src/web_security.py` (`SecurityMiddleware`) | Pure ASGI middleware. Adds `config.SECURITY_HEADERS` to every HTTP response without overriding a header Streamlit already set; refuses an `Origin` that is not byte-for-byte `https://<PUBLIC_HOSTNAME>` (no case folding, no trailing dot, no explicit port, `null` refused, more than one `Origin` header refused) with a fixed `403 {"detail":"Forbidden."}` (HTTP) or a `websocket.close` before accept (WebSocket); passes lifespan scopes through; raises on any unknown scope type; never echoes Origin or Host. |
+| `src/sso.py` (`TrustedHeaderLogin`) | Identity gate. `identity_from_headers` reads the header only through `get_all` (never `[]`/`.get()`), requires exactly one value, and validates ASCII-printable/length. `TrustedHeaderLogin.login_identity` compares the lower-cased login against the single `SSO_ALLOWED_LOGIN` with `hmac.compare_digest`, re-checks the single-account rule, and maps it to the one admin-created `SSO_ACCOUNT` via the existing `Authenticator.start_session`. No account is ever created by sign-in. The identity value is never logged or returned; logs carry a `RefusalReason` enum only. |
+| `src/deployment.py` | `check_private_mode()` enforces the ADR 0016 runtime rule: exactly one enabled account whose username equals `SSO_ACCOUNT`, and none of the forbidden environment variables set (`CLAUDE_CODE_OAUTH_TOKEN`, `TRUSTRAG_API_URL`, `API_KEY`, plus `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` with `claude_code`). No-op in `local` mode. |
+
+### Modes and guards
+
+`DEPLOYMENT_MODE` is `local` (default) or `private_cloud`. `SSO_MODE=tailscale` is allowed only in `private_cloud`;
+`private_cloud` also requires accounts on and local backends (ChromaDB + SQLite). The runtime single-account check
+runs at four fail-closed points (ADR 0016): the UI-server lifespan, every SSO sign-in, the admin CLI `create`, and
+`app.py` itself — which refuses to render in `private_cloud` unless the in-process marker set by `src/ui_server.py`
+is true, so `streamlit run app.py` (the Dockerfile CMD) can never serve private mode without the middleware and the
+lifespan check. The FastAPI API refuses to start in `private_cloud` and never reads the identity header in any mode.
+
+### Secrets and storage
+
+The Claude subscription token is a root-managed `0400` file on the VM (default `/etc/trustrag/claude_token` inside a
+`0700` root-owned directory), bind-mounted read-only at `/run/secrets/claude_code_oauth_token` exactly as in the
+local shapes. Nothing secret is in the image, the repo, `.env.cloud`, the container environment or `docker inspect`.
+Documents and sessions live in local ChromaDB + SQLite WAL on a named Docker volume; backups are manual, over the
+tailnet, and never include `/etc/trustrag`.
+
+### Accepted deviations
+
+- **No HTTP listener instead of HTTP-to-HTTPS redirects** (SPEC-GAP-095): nothing listens on plain HTTP; `tailscale
+  serve` terminates TLS on the `ts.net` name. A client that tries plain HTTP simply fails to connect rather than
+  being redirected.
+- **Root-owned token file instead of a platform secret store** (SPEC-GAP-104): the subscription token is a
+  root-managed `0400` file on the VM rather than OCI Vault (which would need the OCI CLI/SDK and an instance-principal
+  policy on the host). P8-AC4 is met in substance — secrets never in the image, repo or container environment — but
+  not literally. The human accepted this deviation at the P8 gate (2026-11-06).

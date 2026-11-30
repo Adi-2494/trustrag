@@ -11,6 +11,21 @@ from typing import Literal, NotRequired
 # typing_extensions.TypedDict: FastAPI/pydantic need it to build response schemas on Python < 3.12.
 from typing_extensions import TypedDict
 
+
+class CallUsage(TypedDict):
+    """Per-request aggregate of model calls and token usage (P9-AC1, SPEC-GAP-131).
+
+    All token fields are 0 when the provider returns no usage data (e.g. FakeLLM, claude_code
+    CLI); they are never fabricated.  cache_hit reflects the S3 answer cache, not prompt caching.
+    """
+
+    calls: int  # model calls made while serving this request
+    input_tokens: int  # summed input tokens (0 when provider returns no usage)
+    output_tokens: int  # summed output tokens (0 when provider returns no usage)
+    cache_read_input_tokens: int  # 0 unless prompt-caching hit on the API path
+    cache_hit: bool  # True when the S3 answer cache served this result without any model call
+
+
 Risk = Literal["LOW", "MEDIUM", "HIGH"]
 ClaimStatus = Literal["SUPPORTED", "PARTIALLY_SUPPORTED", "NOT_SUPPORTED"]
 
@@ -79,6 +94,7 @@ class UploadResult(TypedDict):
     chunks_indexed: int
     chunks_removed: int
     report: ScanReport
+    usage: NotRequired[CallUsage]  # P9-AC1: per-request call/token totals; absent in pre-P9 callers (B7 compat)
 
 
 class AskResult(TypedDict):
@@ -89,6 +105,7 @@ class AskResult(TypedDict):
     verification: Verification | None
     seconds: float
     request_id: str
+    usage: NotRequired[CallUsage]  # P9-AC1: per-request call/token totals; absent in pre-P9 callers (B7 compat)
 
 
 class Principal(TypedDict):

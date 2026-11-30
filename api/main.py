@@ -6,10 +6,14 @@ TrustRAG HTTP API - a thin layer over `TrustRAGService`.
 Workspace ids are random 128-bit values that act as capabilities: only someone who holds the id can read or
 change that workspace. Set API_KEY to require an X-API-Key header on every call (do this before exposing
 the API beyond localhost).
+
+In `private_cloud` deployment mode the API refuses to start: the cloud shape uses only the in-process
+service via the Streamlit UI (ADR 0016, plan section 2.4). The identity header is never read by the API.
 """
 
 import hmac
 import math
+import os
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Annotated
@@ -22,12 +26,49 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from src import config
 from src.accounts import LoginFailed, LoginRateLimited
-from src.llm import LLMError
-from src.loader import LoaderError
-from src.models import AskResult, SessionInfo, UploadResult, WorkspaceList
-from src.observability import METRICS, event, request_id_var, setup_logging
-from src.service import NotAuthenticated, TrustRAGService, UploadRejected, WorkspaceLimitReached
-from src.state import StorageUnavailable
+
+# Refuse to start in private_cloud mode (ADR 0016, plan 2.4).
+# Read from environment at import time so that monkeypatch.setenv works in tests.
+_deployment_mode = os.environ.get("DEPLOYMENT_MODE", "local")
+if _deployment_mode == "private_cloud":
+    raise RuntimeError(
+        "The TrustRAG HTTP API cannot start in private_cloud deployment mode. "
+        "Use the cloud UI server (src.ui_server) instead."
+    )
+from typing_extensions import TypedDict as _TypedDict  # noqa: E402
+
+from src.llm import LLMError  # noqa: E402
+from src.loader import LoaderError  # noqa: E402
+from src.models import RetrievedChunk, ScanReport, SessionInfo, Verification, WorkspaceList  # noqa: E402
+from src.observability import METRICS, event, request_id_var, setup_logging  # noqa: E402
+from src.service import NotAuthenticated, TrustRAGService, UploadRejected, WorkspaceLimitReached  # noqa: E402
+from src.state import StorageUnavailable  # noqa: E402
+
+
+# B7: the HTTP API response schema must be byte-identical to v1.0.  The internal AskResult and
+# UploadResult (src/models.py) carry a NotRequired `usage` field for in-process callers (P9-AC1),
+# but that field must NOT appear in the OpenAPI component or the JSON response body.  We define
+# local versions here — same names so the OpenAPI components stay "AskResult"/"UploadResult" —
+# containing only the v1 fields.  FastAPI generates the schema from THESE types and filters
+# serialisation accordingly.  The service returns the richer internal types; FastAPI strips the
+# extra field on each.  See SPEC-GAP-143 and docs/SPEC.md P9-AC1 for the reconciliation note.
+class AskResult(_TypedDict):
+    question: str
+    answer: str
+    refused: bool
+    chunks: list[RetrievedChunk]
+    verification: Verification | None
+    seconds: float
+    request_id: str
+
+
+class UploadResult(_TypedDict):
+    file_name: str
+    pages: int
+    chunks_indexed: int
+    chunks_removed: int
+    report: ScanReport
+
 
 setup_logging(config.LOG_LEVEL)
 app = FastAPI(
@@ -272,7 +313,11 @@ def ask_question(workspace: str, body: Question, session: Session) -> AskResult:
     if service.count(workspace, session=session) == 0:  # authorises first, so strangers never see the 409
         raise HTTPException(status_code=409, detail="Upload at least one PDF to this workspace first.")
     try:
-        return service.ask(workspace, body.question, request_id=request_id_var.get(), session=session)
+        # service.ask returns the internal AskResult (src/models.py) which is a superset of this
+        # module's local AskResult.  FastAPI uses the local AskResult as the response_model and
+        # will only serialise and schema-generate the v1 fields (B7 preserved).
+        result = service.ask(workspace, body.question, request_id=request_id_var.get(), session=session)
+        return result  # internal superset → local v1 shape; extra fields stripped by FastAPI
     except LLMError as error:
         event("ask.failed")
         raise HTTPException(status_code=503, detail=str(error)) from None

@@ -172,3 +172,40 @@ PROMPT_VERSIONS = {
     "ocr": "ocr-v1",
     "rerank": "rerank-v1",
 }
+
+# ---------------------------------------------------------------------------
+# Efficiency (P9)
+# ---------------------------------------------------------------------------
+ANSWER_CACHE: bool = SETTINGS.answer_cache  # off by default (SPEC-GAP-133)
+
+# ---------------------------------------------------------------------------
+# Cloud deployment (P8, ADR 0016/0017/0018)
+# ---------------------------------------------------------------------------
+# Mirrors of the pydantic-settings values, read at call time like the P6 settings above.
+DEPLOYMENT_MODE = SETTINGS.deployment_mode  # "local" or "private_cloud"
+SSO_MODE = SETTINGS.sso_mode  # "off" or "tailscale"
+SSO_ALLOWED_LOGIN = SETTINGS.sso_allowed_login
+SSO_ACCOUNT = SETTINGS.sso_account
+PUBLIC_HOSTNAME = SETTINGS.public_hostname
+SSO_DIAGNOSTICS = SETTINGS.sso_diagnostics
+
+# The header name `tailscale serve` injects (ADR 0017, SPEC-GAP-093).
+SSO_IDENTITY_HEADER = "Tailscale-User-Login"
+SSO_IDENTITY_MAX_CHARS = 254
+
+# Security headers added by SecurityMiddleware to every HTTP response (P8-AC1, SPEC-GAP-096).
+# HSTS: 1 year, no includeSubDomains, no preload (conservative: applies only to this ts.net name).
+# No full CSP: Streamlit's inline scripts make a strict CSP impractical without a nonce infrastructure.
+SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("Strict-Transport-Security", "max-age=31536000"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Permissions-Policy", "geolocation=(), microphone=(), camera=()"),
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+    ("Content-Security-Policy", "frame-ancestors 'none'"),
+)
+
+# Fixed refusal sentence for ADR 0016 (private mode without the middleware marker).
+# Never mentions variable names, paths or values.
+PRIVATE_MODE_REFUSAL = "This application must be served by the cloud UI server in private_cloud mode."

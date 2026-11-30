@@ -47,7 +47,15 @@ def test_api_path_returns_text_and_sends_effort(monkeypatch):
     messages = use_api(monkeypatch, fake_response("24 days"))
     assert llm.call_claude("claude-haiku-5-5", "sys", "q", 100, "low", purpose="answer") == "24 days"
     assert messages.requests[0]["output_config"] == {"effort": "low"}
-    assert messages.requests[0]["messages"] == [{"role": "user", "content": "q"}]
+    # S2 (P9-AC2): _call_api now sends block-form content with cache_control.
+    # The user message must be role "user", and the content must carry the original text.
+    user_messages = messages.requests[0]["messages"]
+    assert len(user_messages) == 1 and user_messages[0]["role"] == "user"
+    content = user_messages[0]["content"]
+    # Content is a list of blocks; the text "q" must appear in one of them.
+    assert isinstance(content, list), f"Expected block-form content list, got {type(content)!r}"
+    all_text = "".join(b.get("text", "") for b in content if isinstance(b, dict))
+    assert "q" in all_text, f"Original prompt text not found in content blocks: {content!r}"
 
 
 def test_api_path_omits_effort_when_not_supported(monkeypatch):

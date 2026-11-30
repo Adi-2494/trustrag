@@ -2,6 +2,10 @@
 TrustRAG - the Streamlit UI. It contains no pipeline logic: every action goes to a backend, which is either
 the in-process `TrustRAGService` or, when TRUSTRAG_API_URL is set, the TrustRAG HTTP API.
 Run with:  streamlit run app.py
+
+P8 (private_cloud mode): this file is also used by `src/ui_server.py` as an ASGI app under uvicorn.
+When DEPLOYMENT_MODE=private_cloud, this script refuses to render unless `src.deployment.SERVED_BY_UI_SERVER`
+is True (set by `src/ui_server.py` before building the app), ensuring the middleware and lifespan run.
 """
 
 import contextlib
@@ -25,6 +29,81 @@ from src.state import StorageUnavailable
 
 st.set_page_config(page_title="TrustRAG", page_icon="🛡️", layout="wide")
 setup_logging(config.LOG_LEVEL)
+
+
+# ---------------------------------------------------------------------------
+# P8: private_cloud mode guard (ADR 0016, threat 80)
+# ---------------------------------------------------------------------------
+# This check runs once per process (Streamlit re-runs the script on each interaction,
+# but module-level globals are only evaluated once at startup). The check is a no-op
+# in local mode (review M2).
+_PRIVATE_MODE_CHECKED: bool = False
+
+
+def _check_private_mode_once() -> None:
+    """Call deployment.check_private_mode() once per process in private_cloud mode."""
+    global _PRIVATE_MODE_CHECKED  # noqa: PLW0603 — flag is set once per process to avoid duplicate calls
+    if _PRIVATE_MODE_CHECKED:
+        return
+    from src import deployment  # local import avoids circular at module level
+
+    deployment.check_private_mode()
+    _PRIVATE_MODE_CHECKED = True
+
+
+# Refuse to render in private_cloud mode unless the middleware and lifespan are in place.
+if config.DEPLOYMENT_MODE == "private_cloud":
+    from src import deployment as _deployment
+
+    if not _deployment.SERVED_BY_UI_SERVER:
+        st.error(config.PRIVATE_MODE_REFUSAL)
+        st.stop()
+    _check_private_mode_once()
+
+
+# ---------------------------------------------------------------------------
+# P8: SSO header seam (ADR 0017)
+# ---------------------------------------------------------------------------
+# The seam function `_get_identity_headers()` returns an object with `get_all(key)`.
+# In production (src/ui_server.py), it delegates to `st.context.headers`.
+# Under AppTest (and when overridden by tests via monkeypatch.setattr(app, ...)), it
+# returns an empty mapping or a test-controlled mapping.
+# This attribute MUST be named exactly `_get_identity_headers` (qa-engineer asserts it).
+
+
+class _EmptyHeaders:
+    """Fallback header mapping returned when not running under the cloud UI server."""
+
+    def get_all(self, key: str) -> list[str]:
+        return []
+
+
+def _get_identity_headers() -> Any:
+    """Return the current request's header mapping for SSO identity extraction.
+
+    In production (st.App under uvicorn), delegates to `st.context.headers`.
+    Under AppTest or streamlit run, returns an empty mapping (SSO won't fire).
+    Tests override this via: monkeypatch.setattr(app_module, '_get_identity_headers', lambda: ...)
+
+    Implementation note: Streamlit's AppTest runs the script in a fresh `__main__` namespace via
+    exec(), so this function is re-created each run.  To allow tests to patch it via
+    `monkeypatch.setattr(app_module, '_get_identity_headers', ...)`, we look up `sys.modules["app"]`
+    and delegate to whatever function is stored there when it differs from ourselves.  In production
+    (no monkeypatch) the imported function also calls `st.context.headers`, so there is no regression
+    (ADR 0017, plan 2.4, review M5).
+    """
+    import sys
+
+    _self_module = sys.modules.get("app")
+    if _self_module is not None:
+        _module_fn = getattr(_self_module, "_get_identity_headers", None)
+        if _module_fn is not None and _module_fn is not _get_identity_headers:
+            # The test has patched the module attribute; use the patched version.
+            return _module_fn()  # type: ignore[no-any-return]
+    try:
+        return st.context.headers
+    except Exception:  # st.context.headers may not be available outside a session
+        return _EmptyHeaders()
 
 
 @st.cache_resource
@@ -160,7 +239,62 @@ def show_sign_in_page() -> None:
 SESSION: str | None = None  # the account session token (None = anonymous), kept only in st.session_state
 OWNED: list[str] = []  # the signed-in account's workspaces
 
-if config.ACCOUNTS_ENABLED:
+# ---------------------------------------------------------------------------
+# P8: SSO identity gate (ADR 0017). Only active when SSO_MODE=tailscale.
+# When SSO_MODE=off this entire block is skipped and behaviour is identical to pre-P8.
+# ---------------------------------------------------------------------------
+if config.SSO_MODE == "tailscale" and config.ACCOUNTS_ENABLED:
+    # Read the identity header through the seam (tests override _get_identity_headers).
+    from src.sso import IdentityRefused, identity_from_headers
+
+    _sso_signed_out = st.session_state.get("sso_signed_out", False)
+
+    if not st.session_state.get("session") and not _sso_signed_out:
+        # Attempt to sign in automatically from the identity header.
+        try:
+            _identity = identity_from_headers(_get_identity_headers())
+            # Sign in via the backend's SSO method.
+            _sso_info = backend.login_trusted_identity(_identity)
+            clear_session_state()
+            st.session_state.session = _sso_info["token"]
+            st.session_state.username = _sso_info["username"]
+            st.rerun()
+        except IdentityRefused:
+            # Identity missing, refused, or no account: show the fixed access-refused page.
+            # No password form, no anonymous fallback (plan 2.4, section 2.1).
+            st.title("🛡️ TrustRAG")
+            st.error("Access refused. Please contact the administrator if you believe this is an error.")
+            st.stop()
+        except Exception:
+            # Unexpected backend fault (not an identity refusal): show a distinct fixed message.
+            # Still fail-closed: no session is created and no content is shown.
+            # st.stop() / st.rerun() are BaseException subclasses (not Exception) so they propagate.
+            st.title("🛡️ TrustRAG")
+            st.error("A temporary error occurred. Please try again later.")
+            st.stop()
+
+    SESSION = st.session_state.get("session")
+    if SESSION:
+        # Validate the existing session; handle expiry without auto-re-sign-in (SPEC-GAP-101).
+        try:
+            OWNED = [w["workspace"] for w in backend.list_workspaces(session=SESSION)["workspaces"]]
+            if not OWNED:
+                OWNED = [backend.new_workspace(session=SESSION)]
+        except NotAuthenticated:
+            # Session expired: clear state but do NOT immediately re-sign-in with the identity.
+            # The sso_signed_out flag prevents auto-sign-in on the next render.
+            clear_session_state()
+            st.session_state.sso_signed_out = True
+            st.session_state.notice = "Your session has ended. Please reload the page to sign in again."
+            st.rerun()
+        except WorkspaceLimitReached as e:
+            st.error(str(e))
+            st.stop()
+        if st.session_state.get("workspace") not in OWNED:
+            select_workspace(OWNED[0])
+
+elif config.ACCOUNTS_ENABLED:
+    # SSO_MODE=off — original P6/P7 behaviour, no changes.
     if not st.session_state.get("session") and not st.session_state.get("anonymous"):
         show_sign_in_page()
     SESSION = st.session_state.get("session")
@@ -351,6 +485,11 @@ def show_account_controls() -> None:
         # Already ended on the server, or the API is unreachable: the local state is cleared either way.
         with contextlib.suppress(NotAuthenticated, LLMError):
             backend.logout(SESSION or "")
+        # In SSO mode, prevent auto re-sign-in after explicit sign-out (SPEC-GAP-101).
+        if config.SSO_MODE == "tailscale":
+            clear_session_state()
+            st.session_state.sso_signed_out = True
+            st.rerun()
         restart_signed_out()
     st.session_state.workspace_select = WORKSPACE  # keep the box in step with the current workspace
     st.selectbox(

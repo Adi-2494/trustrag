@@ -5,6 +5,7 @@ Anything an operator may change per deployment lives here; a bad value (unknown 
 unknown risk level) fails fast with a clear error instead of misbehaving later.
 """
 
+import re
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, ModelWrapValidatorHandler, ValidationError, field_validator, model_validator
@@ -12,9 +13,18 @@ from pydantic_core import InitErrorDetails, PydanticCustomError
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 Provider = Literal["claude_code", "anthropic", "bedrock"]
+DeploymentMode = Literal["local", "private_cloud"]
+SsoMode = Literal["off", "tailscale"]
 _RISKS = ("HIGH", "MEDIUM", "LOW")
 _PG_SCHEMES = ("postgresql://", "postgres://")
 _REDIS_SCHEMES = ("redis://", "rediss://")
+# SSO_ALLOWED_LOGIN: characters valid for an email-like identity, no comma, whitespace, control or
+# HTML-injection characters (<, >). The plan says "ASCII printable, no comma/whitespace" which is
+# broader; we apply the stricter email-safe character set as the conservative default (SPEC-GAP-139).
+# Allowed: a-z, A-Z, 0-9, and email-safe specials: ! # $ % & ' * + . / = ? @ ^ _ ` { | } ~ -
+_SSO_LOGIN_RE = re.compile(r"[a-zA-Z0-9!#$%&'*+./=?@^_`{|}~\-]{3,254}")
+# PUBLIC_HOSTNAME: lowercase DNS label sequence ending in .ts.net, no scheme/port/path
+_HOSTNAME_RE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.ts\.net")
 
 
 class Settings(BaseSettings):
@@ -54,10 +64,57 @@ class Settings(BaseSettings):
     database_url: str = Field(default="", repr=False)
     redis_url: str = Field(default="", repr=False)
 
+    # Efficiency (P9): opt-in answer cache.  Off by default to preserve byte-identical baseline behaviour.
+    answer_cache: bool = False  # SPEC-GAP-133: exact-match per-workspace answer cache (safe default = off)
+
+    # Cloud deployment (P8, ADR 0016/0017/0018): opt-in; default keeps every pre-P8 behaviour unchanged.
+    # Values that could contain user-supplied data (login, account, hostname) are never echoed in errors (review L8).
+    deployment_mode: DeploymentMode = "local"
+    sso_mode: SsoMode = "off"
+    sso_allowed_login: str = Field(default="", repr=False)
+    sso_account: str = Field(default="", repr=False)
+    public_hostname: str = Field(default="", repr=False)
+    sso_diagnostics: bool = False
+
     @field_validator("llm_provider", mode="before")
     @classmethod
     def _lower(cls, value: str) -> str:
         return str(value).strip().lower()
+
+    @field_validator("sso_allowed_login", mode="before")
+    @classmethod
+    def _validate_sso_allowed_login(cls, value: str) -> str:
+        """Validate format when non-empty; never echo the value (review L8)."""
+        s = str(value)
+        if s and not _SSO_LOGIN_RE.fullmatch(s):
+            raise ValueError(
+                "SSO_ALLOWED_LOGIN must be 3-254 characters using only letters, digits, "
+                "and the symbols ! # $ % & ' * + . / = ? @ ^ _ ` { | } ~ -"
+            )
+        return s
+
+    @field_validator("sso_account", mode="before")
+    @classmethod
+    def _validate_sso_account(cls, value: str) -> str:
+        """Validate format when non-empty; never echo the value (review L8)."""
+        s = str(value)
+        if s:
+            from src.passwords import canonical_username
+
+            if canonical_username(s) != s:
+                raise ValueError(
+                    "SSO_ACCOUNT must be a valid canonical username (a-z, 0-9, dot, dash, underscore; 3-32 chars)."
+                )
+        return s
+
+    @field_validator("public_hostname", mode="before")
+    @classmethod
+    def _validate_public_hostname(cls, value: str) -> str:
+        """Validate format when non-empty; never echo the value (review L8)."""
+        s = str(value)
+        if s and not _HOSTNAME_RE.fullmatch(s):
+            raise ValueError("PUBLIC_HOSTNAME must be a lowercase ts.net DNS name with no scheme, port, or path.")
+        return s
 
     @field_validator("scan_excluded_risks", mode="before")
     @classmethod
@@ -73,9 +130,9 @@ class Settings(BaseSettings):
     @classmethod
     def _check_backends(cls, data: Any, handler: ModelWrapValidatorHandler["Settings"]) -> "Settings":
         settings = handler(data)
-        problem = _backend_problem(settings)
+        problem = _backend_problem(settings) or _cloud_problem(settings)
         if problem is not None:
-            # Built by hand so the error carries no `input`: a pydantic error would repeat the URLs (credentials).
+            # Built by hand so the error carries no `input`: a pydantic error would repeat URLs or SSO values.
             raise ValidationError.from_exception_data(
                 "Settings",
                 [InitErrorDetails(type=PydanticCustomError("backend_settings", problem), loc=(), input="")],
@@ -97,6 +154,39 @@ def _backend_problem(settings: Settings) -> str | None:
 
 def _has_scheme(url: str, schemes: tuple[str, ...]) -> bool:
     return url.startswith(schemes) and " " not in url
+
+
+def _cloud_problem(settings: Settings) -> str | None:
+    """Fixed sentences for cloud-mode settings errors; no SSO value, login or hostname is echoed (review L8)."""
+    mode = settings.deployment_mode
+    sso = settings.sso_mode
+
+    if mode == "local" and sso != "off":
+        return "SSO mode is only available in private_cloud deployment mode."
+    if settings.sso_diagnostics and sso != "tailscale":
+        return "SSO_DIAGNOSTICS is only allowed when SSO_MODE is tailscale."
+    if mode == "private_cloud":
+        return _private_cloud_problem(settings, sso)
+    return None
+
+
+def _private_cloud_problem(settings: Settings, sso: str) -> str | None:  # noqa: PLR0911
+    """Validation for private_cloud mode fields; no SSO value, login or hostname is echoed (review L8)."""
+    if sso != "tailscale":
+        return "private_cloud deployment mode requires sso_mode=tailscale."
+    if not settings.accounts_enabled:
+        return "private_cloud deployment mode requires accounts_enabled=true."
+    if settings.vector_store != "chroma" or settings.state_backend != "sqlite":
+        return "private_cloud deployment mode requires vector_store=chroma and state_backend=sqlite."
+    if not settings.sso_allowed_login or not _SSO_LOGIN_RE.fullmatch(settings.sso_allowed_login):
+        return "private_cloud deployment mode requires a valid SSO_ALLOWED_LOGIN."
+    from src.passwords import canonical_username
+
+    if not settings.sso_account or canonical_username(settings.sso_account) != settings.sso_account:
+        return "private_cloud deployment mode requires a valid SSO_ACCOUNT."
+    if not settings.public_hostname or not _HOSTNAME_RE.fullmatch(settings.public_hostname):
+        return "private_cloud deployment mode requires a valid PUBLIC_HOSTNAME ending in .ts.net."
+    return None
 
 
 def load_settings() -> Settings:

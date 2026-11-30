@@ -34,3 +34,6 @@ interview_prep/
 .env.server
 secrets/
 *.secret
+
+# Cloud deployment settings (holds SSO_ALLOWED_LOGIN etc.; git-ignored like .env; example is kept)
+.env.cloud

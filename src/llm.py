@@ -21,7 +21,7 @@ from typing import Any, Protocol
 import anthropic
 
 from src import claude_code, config, state
-from src.observability import METRICS, event
+from src.observability import METRICS, event, record_call_usage
 
 # USD per million tokens (input, output) - used for cost reporting only.
 _PRICES = {
@@ -94,43 +94,80 @@ def _get_client() -> Any:
     return _client
 
 
+def _sdk_error_to_llm_error(error: Exception) -> LLMError:
+    """Translate every Anthropic SDK exception into a user-safe LLMError message.
+
+    Listed most-specific first (subclasses before their parents) so the first match wins.
+    """
+    _MESSAGES: list[tuple[type[Exception], str]] = [
+        (anthropic.AuthenticationError, "Your API key was rejected. Check the key in your .env file."),
+        (anthropic.PermissionDeniedError, "Your key does not have access to the configured model."),
+        (anthropic.NotFoundError, "The configured model was not found. Check the model names in src/config.py."),
+        (anthropic.RateLimitError, "Too many requests right now (rate limit). Please wait a minute and try again."),
+        (anthropic.OverloadedError, "Claude is overloaded or having problems right now. Please try again shortly."),
+        (anthropic.InternalServerError, "Claude is overloaded or having problems right now. Please try again shortly."),
+        (anthropic.APITimeoutError, "The request to Claude timed out. Please try again."),
+        (anthropic.APIConnectionError, "Could not connect to Claude. Check your internet connection."),
+    ]
+    for exc_type, message in _MESSAGES:
+        if isinstance(error, exc_type):
+            return LLMError(message)
+    # BadRequestError: check for credit-balance hint before falling back.
+    if isinstance(error, anthropic.BadRequestError):
+        if "credit balance" in str(error).lower():
+            return LLMError("Your API credit balance is too low. Add credit in your account billing page.")
+        return LLMError("Claude rejected the request. Please try again.")
+    return LLMError("An unexpected error occurred. Please try again.")
+
+
+def _build_cached_blocks(system: str, prompt: str | list[Any]) -> tuple[list[dict[str, Any]], list[Any]]:
+    """Build block-form system and user content with cache_control breakpoints (S2, P9-AC2).
+
+    Returns (system_blocks, user_blocks) where both carry a cache_control breakpoint so
+    Anthropic / Bedrock can cache the large static prefix across repeated calls.
+    """
+    system_blocks: list[dict[str, Any]] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+    if isinstance(prompt, list):
+        # Copy the list; add cache_control to the last block (must be a dict to mutate safely).
+        user_blocks: list[Any] = list(prompt)
+        if user_blocks and isinstance(user_blocks[-1], dict):
+            user_blocks[-1] = {**user_blocks[-1], "cache_control": {"type": "ephemeral"}}
+        else:
+            # Fallback: append a sentinel block with just the breakpoint (no text — a no-op for
+            # the model but signals the cache boundary to Anthropic's infrastructure).
+            user_blocks.append({"type": "text", "text": "", "cache_control": {"type": "ephemeral"}})
+    else:
+        user_blocks = [{"type": "text", "text": prompt, "cache_control": {"type": "ephemeral"}}]
+    return system_blocks, user_blocks
+
+
 def _call_api(
     model: str, system: str, prompt: str | list[Any], max_tokens: int, effort: str | None
-) -> tuple[str, int, int]:
+) -> tuple[str, int, int, int]:
+    # S2 (P9-AC2): convert to block form with cache_control. The claude_code path never reaches
+    # this function, so the subscription CLI is unaffected (SPEC-GAP-130).
+    system_blocks, user_blocks = _build_cached_blocks(system, prompt)
+
     request: dict[str, Any] = {
         "model": model,
         "max_tokens": max_tokens,
-        "system": system,
-        "messages": [{"role": "user", "content": prompt}],
+        "system": system_blocks,
+        "messages": [{"role": "user", "content": user_blocks}],
     }
     if effort:
         request["output_config"] = {"effort": effort}
     try:
         response = _get_client().messages.create(**request)
     # Subclasses before their parents (e.g. RateLimitError before APIStatusError), or the general handler wins.
-    except anthropic.AuthenticationError:
-        raise LLMError("Your API key was rejected. Check the key in your .env file.") from None
-    except anthropic.PermissionDeniedError:
-        raise LLMError("Your key does not have access to the configured model.") from None
-    except anthropic.NotFoundError:
-        raise LLMError("The configured model was not found. Check the model names in src/config.py.") from None
-    except anthropic.RateLimitError:
-        raise LLMError("Too many requests right now (rate limit). Please wait a minute and try again.") from None
-    except (anthropic.OverloadedError, anthropic.InternalServerError):
-        raise LLMError("Claude is overloaded or having problems right now. Please try again shortly.") from None
-    except anthropic.BadRequestError as error:
-        if "credit balance" in str(error).lower():
-            raise LLMError("Your API credit balance is too low. Add credit in your account billing page.") from None
-        raise LLMError("Claude rejected the request. Please try again.") from None
-    except anthropic.APITimeoutError:
-        raise LLMError("The request to Claude timed out. Please try again.") from None
-    except anthropic.APIConnectionError:
-        raise LLMError("Could not connect to Claude. Check your internet connection.") from None
+    except anthropic.APIError as error:  # all SDK errors are subclasses of APIError
+        raise _sdk_error_to_llm_error(error) from None
 
     if response.stop_reason == "refusal":  # the safety system declined; say so instead of returning nothing
         raise LLMError("Claude declined to answer this request.")
     text = "".join(block.text for block in response.content if block.type == "text").strip()
-    return text, response.usage.input_tokens, response.usage.output_tokens
+    # Read cache_read_input_tokens if the SDK exposes it (mirrors claude_code.py:123).
+    cache_read = int(getattr(response.usage, "cache_read_input_tokens", 0) or 0)
+    return text, response.usage.input_tokens, response.usage.output_tokens, cache_read
 
 
 def call_claude(
@@ -152,6 +189,7 @@ def call_claude(
     _count_call()
     started = time.perf_counter()
     cost: float | None = None
+    cache_read: int = 0
     try:
         if config.PROVIDER == "claude_code":
             try:
@@ -161,8 +199,10 @@ def call_claude(
             text = str(result["text"])
             tokens_in, tokens_out = int(result["input_tokens"]), int(result["output_tokens"])
             cost = result["cost_usd"]  # notional for subscriptions: what the same usage would cost via the API
+            # claude_code.py already folds cache_read + cache_creation into input_tokens (line 123),
+            # so we cannot separately recover cache_read_input_tokens from the CLI result; leave it 0.
         else:
-            text, tokens_in, tokens_out = _call_api(model, system, prompt, max_tokens, effort)
+            text, tokens_in, tokens_out, cache_read = _call_api(model, system, prompt, max_tokens, effort)
     except LLMError:
         METRICS.inc("llm_errors_total", purpose=purpose)
         event(
@@ -188,6 +228,13 @@ def call_claude(
         output_tokens=tokens_out,
         cost_usd=round(cost, 6) if cost is not None else None,
         duration_ms=round(seconds * 1000),
+    )
+    # S1 (P9-AC1): accumulate into the per-request usage bag.  Tokens are 0 for the fake/CLI
+    # client when usage is unavailable — never fabricated.
+    record_call_usage(
+        input_tokens=tokens_in,
+        output_tokens=tokens_out,
+        cache_read_input_tokens=cache_read,
     )
     return text
 

@@ -1,6 +1,9 @@
-# Secrets - never copy into the image
+# Secrets - never copy into the image.
+# .env.* covers .env.server, .env.cloud, and any future per-shape files.
+# Example files are kept in the build context so they can be read as documentation.
 .env
-.env.server
+.env.*
+!.env*.example
 secrets/
 *.secret
 
